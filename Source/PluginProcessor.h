@@ -1,0 +1,127 @@
+#pragma once
+#include <JuceHeader.h>
+#include "Features.h"
+#include "Styles.h"
+#include "RollEngine.h"
+#include "Licence/Licence.h"
+#include "Finder/DrumLibrary.h"
+
+// AutoRoll 1.0: host-synced snare roll / build-up instrument. Set the drop (a bar, or a MIDI note that starts the roll),
+// pick a style, and it plays the roll, the fill, the kick and the crash. Free / upgrade split: Features.h. Locked
+// settings stay in the session but don't play (effectiveSettings()).
+class AutoRollAudioProcessor final : public juce::AudioProcessor, private juce::Timer
+{
+public:
+    AutoRollAudioProcessor();
+    ~AutoRollAudioProcessor() override;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "AutoRoll"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 3.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    juce::AudioProcessorValueTreeState apvts;
+
+    // ── Licence ─────────────────────────────────────────────────────────────
+    hz::Licence licence { ar::licenceId };
+    hz::LicenceInfo licenceInfo;                 // message thread
+    std::atomic<bool> unlocked { false };        // the audio thread reads this
+    std::atomic<int> licenceVersion { 0 };
+    void setLicenceInfo (const hz::LicenceInfo& i);
+    std::unique_ptr<hz::LicenceWatcher> licenceWatcher;
+    // A session saved with upgrade settings (other style, rises, extras, sounds) that differ from the defaults.
+    bool usesUpgradeSettings() const;
+
+    // ── DRUM FINDER (one library per process; the same index + folders as AutoDrums) ──
+    juce::SharedResourcePointer<df::DrumLibrary> library;
+
+    // ── Settings ────────────────────────────────────────────────────────────
+    roll::EngineSettings rawSettings() const;                        // what the dials say
+    roll::EngineSettings effectiveSettings (bool isUnlocked) const;  // what plays (locked parts off)
+    void applyStyle (int style);                                     // sets every dial the style owns
+    float param (const char* id) const;   // plain value; no allocation (safe on the audio thread)
+    void setParam (const char* id, float plainValue);
+    const roll::Plan& uiPlan();                                      // the plan as it plays (message thread)
+
+    // ── Sounds ──────────────────────────────────────────────────────────────
+    struct SlotSource { int builtin = 0; juce::String path; };
+    static int numBuiltins (int slot);
+    static juce::String builtinName (int slot, int i);
+    static int slotCategory (int slot);                  // the DRUM FINDER category a slot browses
+    SlotSource source (int slot) const { return sources[(size_t) slot]; }
+    roll::SamplePtr current (int slot) const { return chosen[(size_t) slot]; }
+    bool loadBuiltin (int slot, int i);
+    bool loadFile (int slot, const juce::File& f);
+    bool soundAllowed (int slot, const SlotSource& s) const;   // free: only the first built-in snare
+    // NEXT / PREV / SIMILAR (upgrade): built-ins first, then your DRUM FINDER sounds of the slot's kind.
+    struct BrowseInfo { int pos = -1, total = 0; bool similar = false; juce::String label; };
+    BrowseInfo browseInfo (int slot) const;
+    bool step (int slot, int dir);                       // false = needs the upgrade
+    bool similar (int slot);                             // toggles the SIMILAR list for the slot
+    void previewSlot (int slot) { previewRequest = slot; }
+    std::atomic<int> selectedSlot { 0 };
+
+    // ── Audition (plays the roll in a loop while the host is stopped) ──
+    std::atomic<bool> audition { false };
+    roll::RollEngine& getEngine() { return engine; }
+    double hostBpm() const { return lastBpm.load(); }
+    double hostBeatsPerBar() const { return lastBpb.load(); }
+
+    // ── Drag-out (upgrade): the roll from its first hit to the end of the drop bars ──
+    juce::File renderAudio (const juce::File& dir);
+    juce::File renderMidi (const juce::File& dir);
+    static juce::File exportFolder();
+    juce::String exportName() const;
+    // offline render (tests / demos / drag): from rel ppq `from` to `to` at bpm
+    juce::AudioBuffer<float> renderOffline (double sampleRate, double bpm, double from, double to, bool isUnlocked);
+
+private:
+    void timerCallback() override;
+    void publishSlots();
+    roll::SamplePtr builtinSample (int slot, int i);
+    std::vector<juce::String> finderList (int slot) const;
+
+    roll::RollEngine engine;
+    juce::AudioFormatManager formats;
+
+    std::array<SlotSource, roll::numSlots> sources;
+    std::array<roll::SamplePtr, roll::numSlots> chosen;
+    std::array<std::vector<roll::SamplePtr>, roll::numSlots> builtins;
+    struct Browse { bool similar = false; std::vector<juce::String> paths; juce::String to; };
+    std::array<Browse, roll::numSlots> browse;
+
+    juce::SpinLock sampleLock;
+    std::array<roll::SamplePtr, roll::numSlots> pending;
+    bool pendingDirty = false;
+    std::vector<roll::SamplePtr> retired;
+    bool lastUnlocked = false;
+
+    std::atomic<int> previewRequest { -1 };
+    std::atomic<double> lastBpm { 126.0 }, lastBpb { 4.0 };
+    std::vector<int> noteOffsets;
+    std::vector<std::pair<const char*, std::atomic<float>*>> rawParams;   // id -> value, filled once
+    std::vector<std::unique_ptr<juce::String>> idStore;
+    roll::Plan uiPlanCache;
+    double sr = 44100.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoRollAudioProcessor)
+};

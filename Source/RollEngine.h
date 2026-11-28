@@ -1,0 +1,151 @@
+#pragma once
+// AutoRoll engine: plays the roll plan (RollPlan.h) against a timeline, sample-accurately.
+//
+// Time sources: the host transport (playing), AUDITION (an internal loop around the roll while the host is stopped),
+// or a free-running clock for live MIDI notes with the host stopped. Each block is cut into <= 32-sample pieces (and
+// at cycle-loop wraps and MIDI notes); a hit lands on the first sample whose position is at or after its time.
+// Jumps (cycle loops, locating) are detected against where this block should have started: playing voices fade out
+// in 10 ms, and anything still ringing at the new position (a crash, the reverse snare...) starts part-way in with a
+// short fade, so nothing clicks and nothing is missed or doubled.
+//
+// Buses: ROLL (snare, clap, fill, reverse) -> high-pass sweep -> gate (the GAP) + reverb send; DROP (crash, kick) dry.
+// No allocation on the audio thread: voices, plan and buffers are sized in prepare().
+#include <juce_audio_basics/juce_audio_basics.h>
+#include "RollPlan.h"
+#include "Finder/DrumAnalysis.h"
+#include <array>
+#include <atomic>
+#include <memory>
+
+namespace roll
+{
+struct Sample
+{
+    juce::AudioBuffer<float> data;      // 2 channels, trimmed, faded at the end
+    juce::AudioBuffer<float> reverse;   // snare slot: reversed (with a reverb tail), else empty
+    double rate = 44100.0;
+    juce::String name, path;            // path empty = built-in
+    int builtin = -1;
+    df::Features feat;
+};
+using SamplePtr = std::shared_ptr<const Sample>;
+
+// Decoded audio in (any channels / rate) -> a ready Sample. makeReverse for the snare slot.
+SamplePtr makeSample (const juce::AudioBuffer<float>& audio, double rate, const juce::String& name, const juce::String& path,
+                      int builtin, bool makeReverse);
+
+struct Transport
+{
+    bool playing = false;
+    double ppq = 0.0, bpm = 120.0, beatsPerBar = 4.0;
+    bool looping = false;
+    double loopStart = 0.0, loopEnd = 0.0;
+};
+
+enum Trigger : int { atBar = 0, midiNote };
+
+struct EngineSettings
+{
+    Settings plan;
+    int trigger = atBar;
+    int dropBar = 33;                      // 1-based bar of the drop
+    std::array<float, numSlots> slotGain { 1, 1, 1, 1, 1 };
+    float output = 1.0f;
+};
+
+class RollEngine
+{
+public:
+    RollEngine();
+    void prepare (double sampleRate, int maxBlock);
+    void reset();
+
+    // Audio thread (or the offline renderer), before process().
+    void setSettings (const EngineSettings& s) { settings = s; }
+    void setSample (int slot, SamplePtr s) { if (slot >= 0 && slot < numSlots) samples[(size_t) slot] = std::move (s); }
+    void setAudition (bool on) { audition = on; }
+    void preview (int slot);   // one hit of a slot's sound right now (auditioning a new sound while stopped)
+
+    // noteOffsets: sample offsets of MIDI note-ons in this block (ascending). L / R are overwritten.
+    void process (float* L, float* R, int n, const Transport& t, const int* noteOffsets = nullptr, int numNotes = 0);
+
+    const Plan& getPlan() const { return plan; }
+    double anchor() const { return anchorPpq; }       // absolute ppq of the roll start (host time) if known
+
+    // For the editor (written every block)
+    std::atomic<double> uiRel { -1.0e9 };              // where the playhead is, relative to the roll start
+    std::atomic<bool> uiActive { false };              // a time source is running and the roll position is known
+    std::atomic<int> uiSource { 0 };                   // 0 none, 1 host, 2 audition, 3 live note
+
+    // Tests
+    int activeVoices() const;
+    int jumpsSeen = 0;
+
+    static constexpr int maxVoices = 64, perSlotVoices = 12, subBlock = 32;
+
+private:
+    struct Voice
+    {
+        SamplePtr smp;
+        const float* d[2] { nullptr, nullptr };
+        int len = 0;
+        double pos = 0.0, inc = 1.0;
+        float gl = 1.0f, gr = 1.0f;
+        int slot = 0, delay = 0;
+        bool rollBus = true, active = false;
+        int fadeIn = 0, fadeInLen = 1;
+        int fadeOut = -1, fadeOutLen = 1;
+        juce::uint32 age = 0;
+    };
+    struct SVF
+    {
+        float g = 0.0f, k = 1.41f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, ic1 = 0.0f, ic2 = 0.0f;
+        void set (float hz, float q, double sr)
+        {
+            g = (float) std::tan (juce::MathConstants<double>::pi * juce::jlimit (10.0, sr * 0.45, (double) hz) / sr);
+            k = 1.0f / q; a1 = 1.0f / (1.0f + g * (g + k)); a2 = g * a1; a3 = g * a2;
+        }
+        void clear() { ic1 = ic2 = 0.0f; }
+        // returns { low, band, high }
+        inline void tick (float x, float& lp, float& bp, float& hp)
+        {
+            const float v3 = x - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2.0f * v1 - ic1; ic2 = 2.0f * v2 - ic2;
+            lp = v2; bp = v1; hp = x - k * v1 - v2;
+        }
+    };
+
+    void rebuildIfNeeded (double bpm, double beatsPerBar);
+    void renderPiece (float* L, float* R, int start, int m, double ppq, double windowFrom, bool timeRunning);
+    void startVoice (const Event& e, int delay, double elapsedSamples);
+    void fadeAll (int samples, bool rollOnly = false);
+    void catchUp (double rel);
+    double samplesPerQuarter() const { return sr * 60.0 / juce::jmax (1.0, curBpm); }
+
+    EngineSettings settings, planned;
+    bool havePlan = false;
+    Plan plan;
+    std::array<SamplePtr, numSlots> samples;
+    std::array<Voice, maxVoices> voices;
+    juce::uint32 ageCounter = 0;
+
+    double sr = 44100.0, curBpm = 120.0, curBpb = 4.0;
+    int maxBlockSize = 512;
+    juce::AudioBuffer<float> bus;              // 0/1 roll, 2/3 drop, 4/5 reverb send
+    juce::Reverb reverb;
+    SVF hp[2], sendHp[2], riserBp[2];
+    juce::Random noise { 99 };
+    float hpHz = 20.0f, sendG = 0.0f, riserG = 0.0f, riserF = 350.0f, gateG = 1.0f, outG = 1.0f;
+    bool gapCleared = false;
+
+    // timeline state
+    int lastSource = 0;                         // 0 none, 1 host, 2 audition, 3 free
+    double expectedPpq = 0.0;
+    bool haveExpected = false;
+    double anchorPpq = 0.0;
+    bool anchorValid = false;
+    int anchorBase = 0;                         // which clock a MIDI anchor belongs to (1 host, 3 free)
+    double auditionPpq = 0.0, freePpq = 0.0;
+    bool audition = false;
+};
+} // namespace roll
