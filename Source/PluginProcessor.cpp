@@ -386,18 +386,12 @@ bool AutoRollAudioProcessor::similar (int slot)
     auto cur = chosen[(size_t) slot];
     if (cur == nullptr || ! cur->feat.valid) return true;
     auto snap = library->snapshot();
-    const int cat = slotCategory (slot);
-    std::vector<std::pair<float, int>> cand;
-    for (int i = 0; i < (int) snap->entries.size(); ++i)
-    {
-        const auto& e = snap->entries[(size_t) i];
-        if (! e.feat.valid || e.cat == df::loop || e.path == cur->path || ! library->allowed (*snap, i, true)) continue;
-        cand.push_back ({ df::distance (cur->feat, e.feat) + (e.cat == cat ? 0.0f : 1.5f), i });
-    }
-    const int k = juce::jmin (20, (int) cand.size());
-    std::partial_sort (cand.begin(), cand.begin() + k, cand.end());
+    // DRUM FINDER's own SIMILAR search (works for built-in sounds too), excluding the sound itself
+    const int self = cur->path.isNotEmpty() ? snap->find (cur->path) : -1;
+    const auto near = library->similarTo (*snap, cur->feat, slotCategory (slot), 20, true, self,
+                                          self >= 0 ? snap->entries[(size_t) self].size : -1, self >= 0 ? snap->entries[(size_t) self].name : juce::String());
     b.paths.clear();
-    for (int i = 0; i < k; ++i) b.paths.push_back (snap->entries[(size_t) cand[(size_t) i].second].path);
+    for (auto& [i, d] : near) b.paths.push_back (snap->entries[(size_t) i].path);
     b.to = cur->name;
     b.similar = ! b.paths.empty();
     if (b.similar) step (slot, 1);
