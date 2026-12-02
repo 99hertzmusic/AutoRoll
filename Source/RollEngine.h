@@ -12,6 +12,7 @@
 // No allocation on the audio thread: voices, plan and buffers are sized in prepare().
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "RollPlan.h"
+#include "RollEdit.h"
 #include "Finder/DrumAnalysis.h"
 #include <array>
 #include <atomic>
@@ -62,6 +63,9 @@ public:
 
     // Audio thread (or the offline renderer), before process().
     void setSettings (const EngineSettings& s) { settings = s; }
+    // 1.3 NOTE EDITOR: the edit layer (nullptr = the roll as generated). The caller keeps every pointer it ever passed
+    // alive until the engine has moved on (the processor's retire list), so nothing is freed on the audio thread.
+    void setEdits (const EditsPtr& e) { edits = e; }
     void setSample (int slot, SamplePtr s) { if (slot >= 0 && slot < numSlots) samples[(size_t) slot] = std::move (s); }
     void setAudition (bool on) { audition = on; }
     void preview (int slot);   // one hit of a slot's sound right now (auditioning a new sound while stopped)
@@ -124,6 +128,7 @@ private:
     double samplesPerQuarter() const { return sr * 60.0 / juce::jmax (1.0, curBpm); }
 
     EngineSettings settings, planned;
+    EditsPtr edits, plannedEdits;
     bool havePlan = false;
     Plan plan;
     std::array<SamplePtr, numSlots> samples;

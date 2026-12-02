@@ -133,7 +133,7 @@ bool AutoRollAudioProcessor::usesUpgradeSettings() const
             if (std::abs (p->getValue() - p->getDefaultValue()) > 1.0e-4f) return true;
     for (int s = 0; s < numSlots; ++s)
         if (sources[(size_t) s].builtin != 0 || sources[(size_t) s].path.isNotEmpty()) return true;
-    return false;
+    return isEdited();   // 1.3: edited hits / markers
 }
 
 void AutoRollAudioProcessor::setParam (const char* id, float plain)
@@ -150,6 +150,14 @@ void AutoRollAudioProcessor::applyStyle (int i)
 {
     i = juce::jlimit (0, numStyles - 1, i);
     const auto& s = styles[i];
+    // 1.3: a style is a new roll, so it starts without your edits. UNDO brings the old style AND the edits back.
+    if (isEdited())
+    {
+        undoStack.push_back (captureEdits (true));
+        if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+        redoStack.clear();
+        setEdits (nullptr);
+    }
     setParam ("style", (float) i);
     setParam ("length", (float) s.lengthIdx);
     setParam ("curveType", (float) s.curveType);
@@ -240,10 +248,101 @@ EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
 
 const Plan& AutoRollAudioProcessor::uiPlan()
 {
+    const bool u = unlocked.load();
+    auto s = effectiveSettings (u);
+    s.plan.bpm = lastBpm.load(); s.plan.beatsPerBar = lastBpb.load();
+    const auto e = ar::gate::edit (u) ? edits : nullptr;
+    if (uiPlanCache.events.empty() || uiPlanCache.s != s.plan || uiPlanEdits != e || uiPlanUnlocked != u)
+    {
+        build (s.plan, uiPlanCache);
+        applyEdits (uiPlanCache, e.get(), false);
+        uiPlanEdits = e; uiPlanUnlocked = u;
+    }
+    return uiPlanCache;
+}
+
+const Plan& AutoRollAudioProcessor::genPlan()
+{
     auto s = effectiveSettings (unlocked.load());
     s.plan.bpm = lastBpm.load(); s.plan.beatsPerBar = lastBpb.load();
-    if (uiPlanCache.events.empty() || uiPlanCache.s != s.plan) build (s.plan, uiPlanCache);
-    return uiPlanCache;
+    if (genPlanCache.events.empty() || genPlanCache.s != s.plan) build (s.plan, genPlanCache);
+    return genPlanCache;
+}
+
+// ── 1.3 NOTE EDITOR ──────────────────────────────────────────────────────────
+void AutoRollAudioProcessor::setEdits (EditsPtr e)
+{
+    if (e != nullptr && ! e->any()) e = nullptr;   // nothing left to edit: back to the plain roll
+    edits = e;
+    const juce::SpinLock::ScopedLockType l (sampleLock);
+    if (pendingEdits != nullptr) retiredEdits.push_back (pendingEdits);
+    pendingEdits = e;
+    editsDirty = true;
+}
+
+AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureEdits (bool withParams) const
+{
+    UndoEntry u; u.edits = edits;
+    if (withParams)
+        for (auto* prm : getParameters()) u.params.push_back (prm->getValue());
+    return u;
+}
+
+void AutoRollAudioProcessor::restore (const UndoEntry& u)
+{
+    if (! u.params.empty())
+    {
+        auto prms = getParameters();
+        for (int i = 0; i < prms.size() && i < (int) u.params.size(); ++i)
+            if (std::abs (prms[i]->getValue() - u.params[(size_t) i]) > 1.0e-7f)
+            {
+                prms[i]->beginChangeGesture(); prms[i]->setValueNotifyingHost (u.params[(size_t) i]); prms[i]->endChangeGesture();
+            }
+    }
+    setEdits (u.edits);
+}
+
+bool AutoRollAudioProcessor::edit (const std::function<bool (Edits&, const Plan&)>& op, bool undoable)
+{
+    if (! canEdit()) return false;
+    const auto& gen = genPlan();
+    auto next = edits != nullptr ? std::make_shared<Edits> (*edits) : std::make_shared<Edits>();
+    if (! op (*next, gen)) return false;
+    if (undoable)
+    {
+        undoStack.push_back (captureEdits (false));
+        if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+        redoStack.clear();
+    }
+    setEdits (next);
+    return true;
+}
+
+bool AutoRollAudioProcessor::resetEdits()
+{
+    if (! canEdit() || ! isEdited()) return false;
+    undoStack.push_back (captureEdits (false));
+    redoStack.clear();
+    setEdits (nullptr);
+    return true;
+}
+
+bool AutoRollAudioProcessor::undoEdit()
+{
+    if (! canEdit() || undoStack.empty()) return false;
+    auto u = undoStack.back(); undoStack.pop_back();
+    redoStack.push_back (captureEdits (! u.params.empty()));
+    restore (u);
+    return true;
+}
+
+bool AutoRollAudioProcessor::redoEdit()
+{
+    if (! canEdit() || redoStack.empty()) return false;
+    auto r = redoStack.back(); redoStack.pop_back();
+    undoStack.push_back (captureEdits (! r.params.empty()));
+    restore (r);
+    return true;
 }
 
 // ── Sounds ───────────────────────────────────────────────────────────────────
@@ -342,6 +441,10 @@ void AutoRollAudioProcessor::publishSlots()
 
 void AutoRollAudioProcessor::timerCallback()
 {
+    {   // 1.3: edit layers the audio thread has let go of
+        const juce::SpinLock::ScopedLockType l (sampleLock);
+        retiredEdits.erase (std::remove_if (retiredEdits.begin(), retiredEdits.end(), [] (const EditsPtr& e) { return e.use_count() <= 1; }), retiredEdits.end());
+    }
     // Free swapped-out sounds once neither the engine nor a voice uses them (never on the audio thread).
     for (auto it = retired.begin(); it != retired.end();)
     {
@@ -511,6 +614,7 @@ void AutoRollAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             pendingDirty = false;
         }
         if (l.isLocked() && pendingPreview != nullptr) { engine.previewSample (pendingPreview); pendingPreview = nullptr; }
+        if (l.isLocked() && editsDirty) { audioEdits = pendingEdits; editsDirty = false; }   // the old one is on the retire list
     }
 
     Transport t;
@@ -537,6 +641,7 @@ void AutoRollAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     std::sort (noteOffsets.begin(), noteOffsets.end());
 
     engine.setSettings (effectiveSettings (unlocked.load()));
+    if (ar::gate::edit (unlocked.load())) engine.setEdits (audioEdits); else engine.setEdits (nullptr);
     engine.setAudition (audition.load() && ! t.playing);
     if (const int pr = previewRequest.exchange (-1); pr >= 0) engine.preview (pr);
 
@@ -569,6 +674,7 @@ juce::AudioBuffer<float> AutoRollAudioProcessor::renderOffline (double rate, dou
     s.trigger = atBar;
     s.dropBar = s.plan.lengthBars + 5;   // roll starts at bar 5: room for a kick lead-in
     e.setSettings (s);
+    e.setEdits (ar::gate::edit (u) ? edits : nullptr);   // the edited hits + markers, exactly as they play
     for (int i = 0; i < numSlots; ++i)
         e.setSample (i, (u || soundAllowed (i, sources[(size_t) i])) ? chosen[(size_t) i] : builtinSample (i, 0));
     Transport t; t.playing = true; t.bpm = bpm; t.beatsPerBar = lastBpb.load();
@@ -610,9 +716,16 @@ juce::File AutoRollAudioProcessor::renderAudio (const juce::File& dir)
     const bool u = unlocked.load();
     if (! ar::gate::drag (u)) return {};
     dir.createDirectory();
-    const auto plan = uiPlan();
+    const auto& plan = uiPlan();
     const double rate = sr > 0 ? sr : 44100.0;
-    auto audio = renderOffline (rate, lastBpm.load(), 0.0, plan.last, u);
+    // 1.3: from the START marker; to the END marker if it's before the drop (cut there, 5 ms fade), else the drop bars
+    const bool cutEnd = plan.markTo < plan.len - 1.0e-9;
+    auto audio = renderOffline (rate, lastBpm.load(), plan.markFrom, cutEnd ? plan.markTo : plan.last, u);
+    if (cutEnd)
+    {
+        const int fo = juce::jmin (audio.getNumSamples(), (int) (rate * 0.005));
+        for (int c = 0; c < 2; ++c) audio.applyGainRamp (c, audio.getNumSamples() - fo, fo, 1.0f, 0.0f);
+    }
     auto f = dir.getChildFile (exportName() + ".wav").getNonexistentSibling();
     std::unique_ptr<juce::FileOutputStream> os (f.createOutputStream());
     if (os == nullptr) return {};
@@ -639,7 +752,7 @@ juce::File AutoRollAudioProcessor::renderMidi (const juce::File& dir)
     const auto s = effectiveSettings (u);
     for (const auto& e : plan.events)
     {
-        if (e.ppq < 0.0 || e.ppq >= plan.last) continue;   // the kick lead-in before the roll isn't part of the drag
+        if (e.ppq < 0.0 || e.ppq >= plan.last || ! plan.plays (e.ppq)) continue;   // 1.3: only between the markers
         int note = 38;
         switch (e.slot)
         {
@@ -651,7 +764,7 @@ juce::File AutoRollAudioProcessor::renderMidi (const juce::File& dir)
         }
         const float g = e.gain * s.slotGain[(size_t) e.slot];
         const auto vel = (juce::uint8) juce::jlimit (1, 127, (int) std::round (127.0 * std::sqrt (juce::jmin (1.0f, g))));
-        const double on = e.ppq * tpq;
+        const double on = (e.ppq - plan.markFrom) * tpq;   // the drag starts at the START marker
         const double dur = (e.flags & evReverse) ? (plan.len - e.ppq) * tpq : tpq / 8.0;
         seq.addEvent (juce::MidiMessage::noteOn (10, note, vel), on);
         seq.addEvent (juce::MidiMessage::noteOff (10, note), on + dur);
@@ -680,6 +793,30 @@ void AutoRollAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         v.setProperty ("path", sources[(size_t) s].path, nullptr);
         sounds.appendChild (v, nullptr);
     }
+    // 1.3 NOTE EDITOR: the edit layer (appended; a 1.1 / 1.2 session has none and loads as the plain roll)
+    state.removeChild (state.getChildWithName ("Edits"), nullptr);
+    if (isEdited())
+    {
+        juce::ValueTree ev ("Edits");
+        ev.setProperty ("madeLen", edits->madeLen, nullptr);
+        ev.setProperty ("markFrom", edits->markFrom, nullptr);
+        ev.setProperty ("markTo", edits->markTo, nullptr);
+        for (int s = 0; s < numSlots; ++s)
+        {
+            if (! edits->edited[(size_t) s]) continue;
+            juce::MemoryOutputStream mo;   // little-endian, exact (bit-identical after a reload)
+            for (auto& h : edits->hits[(size_t) s])
+            {
+                mo.writeDouble (h.ppq); mo.writeFloat (h.gain); mo.writeFloat (h.semisOff); mo.writeFloat (h.pan);
+                mo.writeByte ((char) (h.panFollows ? 1 : 0)); mo.writeByte ((char) h.flags);
+            }
+            juce::ValueTree lane ("Lane");
+            lane.setProperty ("slot", s, nullptr);
+            lane.setProperty ("hits", mo.getMemoryBlock().toBase64Encoding(), nullptr);
+            ev.appendChild (lane, nullptr);
+        }
+        state.appendChild (ev, nullptr);
+    }
     state.setProperty ("version", JucePlugin_VersionString, nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, dest);
 }
@@ -704,7 +841,39 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
     }
     auto sounds = state.getChildWithName ("Sounds");
     state.removeChild (sounds, nullptr);
+    auto editTree = state.getChildWithName ("Edits");
+    state.removeChild (editTree, nullptr);
     apvts.replaceState (state);
+    {
+        EditsPtr loaded;
+        if (editTree.isValid())
+        {
+            auto ed = std::make_shared<Edits>();
+            ed->madeLen = editTree.getProperty ("madeLen", 0.0);
+            ed->markFrom = editTree.getProperty ("markFrom", -1.0);
+            ed->markTo = editTree.getProperty ("markTo", -1.0);
+            for (auto lane : editTree)
+            {
+                const int s = lane.getProperty ("slot", -1);
+                if (s < 0 || s >= numSlots) continue;
+                juce::MemoryBlock mb;
+                if (! mb.fromBase64Encoding (lane.getProperty ("hits").toString())) continue;
+                juce::MemoryInputStream mi (mb, false);
+                auto& hits = ed->hits[(size_t) s];
+                while (mi.getNumBytesRemaining() >= 22 && (int) hits.size() < maxLaneHits)
+                {
+                    EditHit h;
+                    h.ppq = mi.readDouble(); h.gain = juce::jlimit (0.0f, 1.0f, mi.readFloat()); h.semisOff = mi.readFloat(); h.pan = mi.readFloat();
+                    h.panFollows = mi.readByte() != 0; h.flags = (uint8_t) mi.readByte();
+                    hits.push_back (h);
+                }
+                ed->edited[(size_t) s] = true;
+            }
+            loaded = ed;
+        }
+        undoStack.clear(); redoStack.clear();
+        setEdits (loaded);
+    }
     for (int s = 0; s < numSlots; ++s) { chosen[(size_t) s] = builtinSample (s, 0); sources[(size_t) s] = { 0, {} }; }
     for (auto v : sounds)
     {

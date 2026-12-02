@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoRoll VERSION 1.2.0)
+project(AutoRoll VERSION 1.3.0)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOROLL_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" OFF)
@@ -79,7 +79,7 @@ if(AUTOROLL_BUILD_TEST)
     target_sources(AutoRollTest PRIVATE Test/Main.cpp ${AUTOROLL_SOURCES})
     target_include_directories(AutoRollTest PRIVATE Source)
     target_compile_definitions(AutoRollTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOROLL_TEST=1 JucePlugin_VersionString="1.2.0" JucePlugin_Name="AutoRoll" JUCE_MODAL_LOOPS_PERMITTED=1
+        AUTOROLL_TEST=1 JucePlugin_VersionString="1.3.0" JucePlugin_Name="AutoRoll" JUCE_MODAL_LOOPS_PERMITTED=1
         JucePlugin_Build_Standalone=0)
     target_compile_features(AutoRollTest PRIVATE cxx_std_17)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")

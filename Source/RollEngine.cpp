@@ -111,9 +111,11 @@ void RollEngine::rebuildIfNeeded (double bpm, double bpb)
 {
     settings.plan.bpm = bpm;
     settings.plan.beatsPerBar = bpb;
-    if (havePlan && settings.plan == planned.plan) return;
+    if (havePlan && settings.plan == planned.plan && edits == plannedEdits) return;
     build (settings.plan, plan);
+    applyEdits (plan, edits.get(), true);
     planned = settings;
+    plannedEdits = edits;
     havePlan = true;
 }
 
@@ -225,7 +227,7 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
     {
         if (lastSource == 1 || lastSource == 2) fadeAll ((int) (sr * 0.02));
         haveExpected = false;
-        if (source == 2) auditionPpq = -curBpb;     // one bar before the roll
+        if (source == 2) auditionPpq = plan.markFrom - curBpb;     // one bar before the roll (1.3: the START marker)
         if (source == 3) freePpq = 0.0;
         if (anchorBase != source && settings.trigger == midiNote) anchorValid = false;   // a note from the other clock
     }
@@ -239,8 +241,9 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
 
     double pos = source == 1 ? t.ppq : source == 2 ? auditionPpq : freePpq;
     const bool looping = source == 1 ? (t.looping && t.loopEnd > t.loopStart + 1.0e-6) : source == 2;
-    const double ls = source == 1 ? t.loopStart : -curBpb;
-    const double le = source == 1 ? t.loopEnd : plan.len + 2.0 * curBpb;
+    // AUDITION loops the roll (1.3: between the markers) with a bar before it and the drop bars after it
+    const double ls = source == 1 ? t.loopStart : plan.markFrom - curBpb;
+    const double le = source == 1 ? t.loopEnd : (plan.markTo >= plan.len - 1.0e-9 ? plan.len + 2.0 * curBpb : plan.markTo + curBpb);
 
     double windowFrom = pos;
     bool restart = ! haveExpected && (source == 1 || source == 2);
@@ -325,6 +328,7 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
         }
         const double mid = ppq + 0.5 * m * qps - anchorPpq;
         tHp = plan.filterHz (mid); tLp = plan.lowPassHz (mid); tSend = plan.send (mid); tRiser = plan.riserLevel (mid); tRiserF = plan.riserHz (mid);
+        if (plan.markFrom > 1.0e-9 && ppq - anchorPpq < plan.markFrom) tRiser = 0.0f;   // 1.3: not a sample before the START marker
         tGate = plan.gate (mid);
     }
 

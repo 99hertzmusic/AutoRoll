@@ -100,9 +100,19 @@ struct Plan
     double first = 0.0, last = 0.0;  // the span with any events (kick lead-in / tail included)
     std::vector<Event> events;       // sorted by ppq
     std::vector<double> times;       // scratch (reserved: build() never allocates)
+    std::vector<Event> scratch;      // 1.3: scratch for the note editor's merge (reserved)
     int rollHits = 0;                // snare hits of the roll itself (no fill / layers)
+    // 1.3 START / END markers (relative ppq): only hits from markFrom up to markTo play. markTo == len = the end marker
+    // is on the drop, so the drop's crash / kick play too; pulled in before the drop, the drop hits are cut as well.
+    double markFrom = 0.0, markTo = 32.0;
 
-    Plan() { events.reserve (maxEvents); times.reserve (maxEvents); }
+    Plan() { events.reserve (maxEvents); times.reserve (maxEvents); scratch.reserve (maxEvents); }
+    bool trimmed() const { return markFrom > 1.0e-9 || markTo < len - 1.0e-9; }
+    bool plays (double rel) const
+    {
+        if (markTo >= len - 1.0e-9 && rel >= len - 1.0e-9) return true;   // the drop (only with the end marker on it)
+        return rel >= markFrom - 1.0e-9 && rel < markTo - 1.0e-9;
+    }
 
     // ── Continuous rises (relative ppq). Outside the roll everything is at rest. ──
     double progress (double rel) const { return rel < 0.0 || rel >= len ? 0.0 : rel / len; }
@@ -126,7 +136,7 @@ struct Plan
     }
     float send (double rel) const   { return inRoll (rel) ? (float) (s.space * std::pow (progress (rel), 1.4)) : 0.0f; }
     float spread (double rel) const { return inRoll (rel) ? (float) (s.width * progress (rel)) : 0.0f; }
-    float riserLevel (double rel) const { return inRoll (rel) ? (float) (s.riser * std::pow (progress (rel), 2.0)) : 0.0f; }
+    float riserLevel (double rel) const { return inRoll (rel) && rel >= markFrom && rel < markTo ? (float) (s.riser * std::pow (progress (rel), 2.0)) : 0.0f; }
     float riserHz (double rel) const { return (float) (350.0 * std::pow (24.0, progress (rel))); }
     // 0 inside the GAP, else 1
     float gate (double rel) const { return s.fill == fillGap && rel >= fillStart && rel < len ? 0.0f : 1.0f; }
@@ -239,6 +249,7 @@ inline void build (const Settings& in, Plan& p)
     p.s = in;
     const auto& s = p.s;
     p.len = std::max (1, s.lengthBars) * s.beatsPerBar;
+    p.markFrom = 0.0; p.markTo = p.len;
     p.events.clear();
     p.rollHits = 0;
     const double fillQ = s.fill == fillNone ? 0.0 : std::min (fillLengthBeats (s), p.len);

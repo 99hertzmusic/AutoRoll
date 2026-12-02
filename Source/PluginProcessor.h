@@ -70,7 +70,24 @@ public:
     void applyStyle (int style);                                     // sets every dial the style owns
     float param (const char* id) const;   // plain value; no allocation (safe on the audio thread)
     void setParam (const char* id, float plainValue);
-    const roll::Plan& uiPlan();                                      // the plan as it plays (message thread)
+    const roll::Plan& uiPlan();                                      // the plan as it plays, edits in, markers not trimmed (message thread)
+    const roll::Plan& genPlan();                                     // the plan as the style + dials make it (no edits)
+
+    // ── 1.3 NOTE EDITOR (message thread). Edits are a layer on the generated roll (Source/RollEdit.h). Upgrade only
+    // (ar::gate::edit): free shows the lanes, and edits saved in a session don't play until the upgrade. ──
+    bool canEdit() const { return ar::gate::edit (unlocked.load()); }
+    const roll::Edits* currentEdits() const { return edits.get(); }
+    roll::EditsPtr editsPtr() const { return edits; }
+    bool isEdited() const { return edits != nullptr && edits->any(); }
+    // Runs op on a copy of the edit layer; if it returns true the copy becomes the layer (and plays). A drag calls with
+    // undoable = true once at the start, then false while it moves (one UNDO step per gesture, as in AutoChop).
+    bool edit (const std::function<bool (roll::Edits&, const roll::Plan& gen)>& op, bool undoable = true);
+    bool resetEdits();                                               // RESET: back to the style (undoable)
+    bool undoEdit();
+    bool redoEdit();
+    bool canUndoEdit() const { return ! undoStack.empty(); }
+    bool canRedoEdit() const { return ! redoStack.empty(); }
+    int uiGrid = 16;                                                 // the editor's grid (hits per whole note), not saved
 
     // ── Sounds ──────────────────────────────────────────────────────────────
     struct SlotSource { int builtin = 0; juce::String path; };
@@ -106,6 +123,18 @@ public:
 
 private:
     void timerCallback() override;
+    void setEdits (roll::EditsPtr e);   // publish to the audio thread
+    struct UndoEntry { roll::EditsPtr edits; std::vector<float> params; };   // params: only for a STYLE pick (it clears the edits)
+    UndoEntry captureEdits (bool withParams) const;
+    void restore (const UndoEntry& u);
+    std::vector<UndoEntry> undoStack, redoStack;
+    roll::EditsPtr edits;                           // message thread
+    roll::EditsPtr pendingEdits, audioEdits;        // sampleLock / audio thread
+    bool editsDirty = false;
+    std::vector<roll::EditsPtr> retiredEdits;       // freed on the timer once nothing else holds them
+    roll::Plan genPlanCache;
+    roll::EditsPtr uiPlanEdits;
+    bool uiPlanUnlocked = false;
     void publishSlots();
     roll::SamplePtr builtinSample (int slot, int i);
     std::vector<juce::String> finderList (int slot) const;

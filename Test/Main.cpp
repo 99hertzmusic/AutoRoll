@@ -2,6 +2,7 @@
 //   AutoRollTest <outdir> [quick]     every test; demos, UI snapshots and the drag-out files go to <outdir>
 //   AutoRollTest ui <outdir>          UI snapshots only
 //   AutoRollTest demos <outdir>       the demo WAVs only
+//   AutoRollTest edit <outdir>        1.3: the note editor tests only (+ the edited / trimmed review WAVs)
 //   AutoRollTest styles <outdir>      1.1: every style as an 8-bar build into a drop (+ the near-twins back to back)
 //   AutoRollTest golden               prints the original 5 styles' render hashes (goldenHashes)
 //   AutoRollTest render <style> <bpm> <bars> <out.wav>   one style's build (at least <bars>) into the drop + 2 bars
@@ -839,6 +840,307 @@ static void demos (const juce::File& outDir)
     }
 }
 
+// ── 1.3 NOTE EDITOR ──────────────────────────────────────────────────────────
+static std::vector<Event> laneOf (const Plan& p, int slot)
+{
+    std::vector<Event> v;
+    for (auto& e : p.events) if (e.slot == slot) v.push_back (e);
+    return v;
+}
+static bool hasHit (const Plan& p, int slot, double t) { for (auto& e : p.events) if (e.slot == slot && std::abs (e.ppq - t) < 1.0e-6) return true; return false; }
+static const Event* hitAt (const Plan& p, int slot, double t) { for (auto& e : p.events) if (e.slot == slot && std::abs (e.ppq - t) < 1.0e-6) return &e; return nullptr; }
+// first sample where two renders differ
+static int firstDiff (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+{
+    const int n = juce::jmin (a.getNumSamples(), b.getNumSamples());
+    for (int i = 0; i < n; ++i)
+        for (int c = 0; c < 2; ++c) if (std::abs (a.getSample (c, i) - b.getSample (c, i)) > 1.0e-6f) return i;
+    return -1;
+}
+static double rmsRange (const juce::AudioBuffer<float>& b, int from, int to)
+{
+    double s = 0.0; int n = 0;
+    for (int c = 0; c < 2; ++c) for (int i = juce::jmax (0, from); i < juce::jmin (to, b.getNumSamples()); ++i) { s += b.getSample (c, i) * b.getSample (c, i); ++n; }
+    return n > 0 ? std::sqrt (s / n) : 0.0;
+}
+
+static void editTests (const juce::File& outDir)
+{
+    std::printf ("\n== Note editor (1.3) ==\n");
+    const double bpm = 126.0, rate = 48000.0, spq = rate * 60.0 / bpm;
+    auto edit = [] (APP& p, std::function<bool (Edits&, const Plan&)> op) { return p.edit (op); };
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (0);   // TECH HOUSE: 8 bars, 1/8 > 1/16 > 1/32 snare, kick roll, 1/4 crashes
+        const auto gen = p->genPlan();
+        const auto snares0 = laneOf (gen, snare);
+        expect (! p->isEdited() && p->uiPlan().events.size() == gen.events.size(), "a new session is the plain roll (not EDITED)");
+
+        // ADD: a snare between two 1/8 hits, on the grid, at a level shaped like its neighbours
+        expect (! hasHit (gen, snare, 0.25) && hasHit (gen, snare, 0.0) && hasHit (gen, snare, 0.5), "tech house starts at 1/8 (0, 0.5...)");
+        expect (edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, snare, 0.25); }), "ADD a snare at 0.25");
+        const auto* a = hitAt (p->uiPlan(), snare, 0.25);
+        const float g0 = hitAt (gen, snare, 0.0)->gain, g1 = hitAt (gen, snare, 0.5)->gain;
+        expect (a != nullptr && p->isEdited() && (int) laneOf (p->uiPlan(), snare).size() == (int) snares0.size() + 1, "ADD: the lane has one more hit and shows EDITED");
+        expect (a != nullptr && a->gain > juce::jmin (g0, g1) * 0.5f && a->gain < juce::jmax (g0, g1) * 1.5f && (a->flags & evRoll),
+                "ADD: its level follows the contour (" + juce::String (juce::Decibels::gainToDecibels (a != nullptr ? a->gain : 0.0f), 1) + " dB between "
+                + juce::String (juce::Decibels::gainToDecibels (g0), 1) + " and " + juce::String (juce::Decibels::gainToDecibels (g1), 1) + ")");
+        expect (! edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, snare, 0.25); }), "ADD on an existing hit does nothing");
+        // the other lanes still follow the style
+        expect (laneOf (p->uiPlan(), kick).size() == laneOf (gen, kick).size() && laneOf (p->uiPlan(), crash).size() == laneOf (gen, crash).size(), "untouched lanes (kick, crash) are the style's");
+
+        // MOVE
+        std::vector<HitKey> keys { { snare, 0.25 } };
+        expect (edit (*p, [&keys] (Edits& x, const Plan& g) { return moveHits (x, g, keys, 0.125); }) && std::abs (keys[0].ppq - 0.375) < 1.0e-9, "MOVE it to 0.375");
+        expect (hasHit (p->uiPlan(), snare, 0.375) && ! hasHit (p->uiPlan(), snare, 0.25), "MOVE: at 0.375, gone from 0.25");
+        std::vector<HitKey> over { { snare, 0.375 } };
+        edit (*p, [&over] (Edits& x, const Plan& g) { return moveHits (x, g, over, 0.125); });
+        expect (hasHit (p->uiPlan(), snare, 0.5) && (int) laneOf (p->uiPlan(), snare).size() == (int) snares0.size(), "MOVE onto another hit replaces it (no doubled hit)");
+        p->undoEdit();
+        expect (hasHit (p->uiPlan(), snare, 0.375) && (int) laneOf (p->uiPlan(), snare).size() == (int) snares0.size() + 1, "UNDO the move");
+        p->redoEdit();
+        expect ((int) laneOf (p->uiPlan(), snare).size() == (int) snares0.size(), "REDO it");
+        p->undoEdit();
+
+        // VELOCITY
+        const float before = hitAt (p->uiPlan(), snare, 1.0)->gain;
+        edit (*p, [] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 1.0 } }, -6.0f); });
+        expect (std::abs (hitAt (p->uiPlan(), snare, 1.0)->gain / before - 0.501f) < 0.002f, "LEVEL: -6 dB on one hit");
+        edit (*p, [] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 1.0 } }, 60.0f); });
+        expect (std::abs (hitAt (p->uiPlan(), snare, 1.0)->gain - 1.0f) < 1.0e-6f, "LEVEL: capped at 0 dB");
+
+        // DELETE
+        expect (edit (*p, [] (Edits& x, const Plan& g) { return deleteHits (x, g, { { snare, 0.375 }, { snare, 2.0 } }); }), "DELETE two hits");
+        expect (! hasHit (p->uiPlan(), snare, 0.375) && ! hasHit (p->uiPlan(), snare, 2.0) && (int) laneOf (p->uiPlan(), snare).size() == (int) snares0.size() - 1, "DELETE: both gone");
+
+        // SET STEP: bar 2 of the snare at 1/32, bar 3 at 1/16T
+        int made = 0;
+        edit (*p, [&made] (Edits& x, const Plan& g) { made = setRate (x, g, 1u << snare, 4.0, 8.0, 32); return made > 0; });
+        std::vector<double> bar2; std::vector<float> lv2;
+        for (auto& e : p->uiPlan().events) if (e.slot == snare && e.ppq >= 4.0 && e.ppq < 8.0) { bar2.push_back (e.ppq); lv2.push_back (e.gain); }
+        bool even = (int) bar2.size() == 32;
+        for (size_t i = 0; even && i < bar2.size(); ++i) even = near (bar2[i], 4.0 + 0.125 * (double) i, 1.0e-9);
+        expect (made == 32 && even, "SET STEP 1/32 on bar 2: 32 hits every 1/32 (" + juce::String ((int) bar2.size()) + ")");
+        float firstBeat = 0, lastBeat = 0; for (int i = 0; i < 8; ++i) { firstBeat += lv2[(size_t) i]; lastBeat += lv2[(size_t) (24 + i)]; }
+        const float fast = juce::Decibels::gainToDecibels (lv2[3]), slowBefore = juce::Decibels::gainToDecibels (hitAt (p->genPlan(), snare, 3.5)->gain);
+        expect (lastBeat > firstBeat && fast > slowBefore - 8.0f && fast < slowBefore + 3.0f, "SET STEP keeps the rising contour (bar 2's last beat louder than its first; levels near the hits around it)");
+        edit (*p, [] (Edits& x, const Plan& g) { return setRate (x, g, 1u << snare, 8.0, 12.0, 24); });
+        int trip = 0; bool tripGrid = true;
+        for (auto& e : p->uiPlan().events) if (e.slot == snare && e.ppq >= 8.0 && e.ppq < 12.0) { tripGrid &= near (std::fmod (e.ppq - 8.0, 1.0 / 6.0), 0.0, 1.0e-9) || near (std::fmod (e.ppq - 8.0, 1.0 / 6.0), 1.0 / 6.0, 1.0e-9); ++trip; }
+        expect (trip == 24 && tripGrid, "SET STEP 1/16T on bar 3: 24 triplet hits");
+        expect (laneOf (p->uiPlan(), kick).size() == laneOf (gen, kick).size(), "SET STEP only touched the snare");
+
+        // the rises still follow the dials on edited hits; an untouched lane still follows its dials
+        const float s0 = hitAt (p->uiPlan(), snare, 6.0)->semis;
+        p->setParam ("pitch", 12.0f);
+        const float s1 = hitAt (p->uiPlan(), snare, 6.0)->semis;
+        expect (std::abs (s0) < 1.0e-6f && std::abs (s1 - 12.0f * std::pow (6.0f / 32.0f, 2.0f)) < 1.0e-4f, "PITCH still rises on edited hits");
+        p->setParam ("kickRollBars", 0);
+        expect (laneOf (p->uiPlan(), kick).size() < laneOf (gen, kick).size(), "an untouched lane follows its dial (KICK ROLL 1 bar)");
+        p->setParam ("kickRollBars", 1); p->setParam ("pitch", 0.0f);
+
+        // LENGTH: edits stay lined up with the drop
+        const auto* late = hitAt (p->uiPlan(), snare, 6.0);
+        expect (late != nullptr, "a set-step hit at 6.0");
+        p->setParam ("length", 2);   // 4 bars: len 16; 6.0 from the start of 8 bars = 26 beats before the drop -> before the new start
+        expect (std::abs (p->uiPlan().len - 16.0) < 1.0e-9 && ! hasHit (p->uiPlan(), snare, 6.0 - 16.0), "LENGTH 4: hits that fall before the new start don't play");
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, snare, g.len - 0.375); });   // 0.375 before the drop
+        p->setParam ("length", 3);
+        expect (hasHit (p->uiPlan(), snare, 32.0 - 0.375) && hasHit (p->uiPlan(), snare, 6.0), "LENGTH back to 8: the edits are where they were, against the drop");
+
+        // RESET
+        expect (p->resetEdits() && ! p->isEdited(), "RESET");
+        bool same = p->uiPlan().events.size() == gen.events.size();
+        for (size_t i = 0; same && i < gen.events.size(); ++i) same = near (p->uiPlan().events[i].ppq, gen.events[i].ppq) && p->uiPlan().events[i].gain == gen.events[i].gain;
+        expect (same, "RESET: exactly the style's roll again");
+        p->undoEdit();
+        expect (p->isEdited() && laneOf (p->uiPlan(), snare).size() != snares0.size(), "UNDO the reset: edits are back");
+
+        // a new STYLE starts without the edits; UNDO brings the style and the edits back
+        p->applyStyle (4);
+        expect (! p->isEdited() && (int) std::lround (p->param ("style")) == 4, "picking a style clears the edits");
+        p->undoEdit();
+        expect (p->isEdited() && (int) std::lround (p->param ("style")) == 0 && std::abs (p->uiPlan().len - 32.0) < 1.0e-9, "UNDO the style pick: TECH HOUSE and the edits again");
+    }
+
+    std::printf ("\n-- the audio follows the edits (sample-accurate) --\n");
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (0);
+        p->setParam ("riser", 0.0f);
+        const auto base = p->renderOffline (rate, bpm, 0.0, 34.0, true);
+        auto check = [&] (const juce::String& what, double expectAt)
+        {
+            const auto b = p->renderOffline (rate, bpm, 0.0, 34.0, true);
+            // (a sound's first samples fade in over 8 samples, so the first audible difference can be a few samples in)
+            const int d = firstDiff (base, b), want = (int) std::ceil (expectAt * spq - 1.0e-4);
+            expect (d >= want && d <= want + 8, what + ": the render changes exactly there (sample " + juce::String (d) + ", expected " + juce::String (want) + ")");
+        };
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, 2.0); });
+        check ("ADD a kick at beat 2", 2.0);
+        p->resetEdits();
+        std::vector<HitKey> k { { snare, 3.0 } };
+        edit (*p, [&k] (Edits& x, const Plan& g) { return moveHits (x, g, k, 0.25); });
+        check ("MOVE the snare at beat 3 to 3.25", 3.0);
+        p->resetEdits();
+        edit (*p, [] (Edits& x, const Plan& g) { return deleteHits (x, g, { { snare, 5.0 } }); });
+        check ("DELETE the snare at beat 5", 5.0);
+        p->resetEdits();
+        edit (*p, [] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 6.0 } }, -9.0f); });
+        check ("LEVEL -9 dB on beat 6", 6.0);
+        p->resetEdits();
+        edit (*p, [] (Edits& x, const Plan& g) { return setRate (x, g, 1u << snare, 8.0, 12.0, 32); });
+        check ("SET STEP 1/32 on bar 3", 8.0);   // from its first hit (re-levelled to the contour)
+        p->resetEdits();
+        // a lane copied into the edit layer but not changed plays the same as the style
+        edit (*p, [] (Edits& x, const Plan& g) { materialise (x, g, snare); materialise (x, g, kick); materialise (x, g, crash); return true; });
+        {
+            const auto b = p->renderOffline (rate, bpm, 0.0, 34.0, true);
+            double worst = 0.0;
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < b.getNumSamples(); ++i) worst = juce::jmax (worst, (double) std::abs (b.getSample (c, i) - base.getSample (c, i)));
+            expect (worst < 1.0e-4, "every lane in the edit layer, nothing changed: sounds the same as the style (max diff " + juce::String (worst, 7) + ")");
+        }
+        p->resetEdits();
+        expect (sameAudio (base, p->renderOffline (rate, bpm, 0.0, 34.0, true)), "RESET: bit-identical to the style again");
+    }
+
+    std::printf ("\n-- START / END markers --\n");
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (0);
+        const auto full = p->renderOffline (rate, bpm, 0.0, 40.0, true);
+        // "I like bars 4 to 8": bar 4 starts at beat 12 of the 8-bar roll, bar 8 ends on the drop (32)
+        expect (edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); }) && p->isEdited(), "START marker on bar 4");
+        const auto& pl = p->uiPlan();
+        expect (std::abs (pl.markFrom - 12.0) < 1.0e-9 && pl.markTo == pl.len && pl.plays (32.0) && ! pl.plays (11.9) && pl.plays (12.0), "bars 4-8 play, the drop plays too (end marker on the drop)");
+        const auto cut = p->renderOffline (rate, bpm, 0.0, 40.0, true);
+        expect (rmsRange (cut, 0, (int) std::floor (12.0 * spq)) == 0.0, "not a sample plays before the START marker (riser too)");
+        expect (rmsRange (cut, (int) (12.0 * spq), (int) (32.0 * spq)) > 0.01 && rmsRange (cut, (int) (32.0 * spq), (int) (34.0 * spq)) > 0.01, "bars 4-8 and the drop crash play");
+        // END marker before the drop: the roll stops there, the drop hits are cut too
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        const auto& pl2 = p->uiPlan();
+        expect (! pl2.plays (24.0) && ! pl2.plays (32.0) && pl2.plays (23.9), "END marker at bar 7: nothing from there, the drop is cut too");
+        const auto mid = p->renderOffline (rate, bpm, 0.0, 40.0, true);
+        expect (rmsRange (mid, (int) (32.0 * spq), (int) (34.0 * spq)) < 0.05 * rmsRange (full, (int) (32.0 * spq), (int) (34.0 * spq)), "no crash on the drop when the END marker is before it");
+        {
+            // what plays (the engine's own plan) = only hits between the markers
+            RollEngine e; e.prepare (rate, 512);
+            auto s = p->effectiveSettings (true); s.plan.bpm = bpm; e.setSettings (s); e.setEdits (p->editsPtr());
+            Transport t; t.playing = true; t.bpm = bpm; t.ppq = 0.0;
+            float L[64], R[64]; e.process (L, R, 64, t);
+            bool inside = ! e.getPlan().events.empty();
+            for (auto& ev : e.getPlan().events) inside &= ev.ppq >= 12.0 - 1.0e-9 && ev.ppq < 24.0;
+            expect (inside, "the engine's plan only has hits from 12 to 24");
+        }
+        // drag-out: only the marked range, starting at the START marker
+        auto dir = outDir.getChildFile ("drag-markers"); dir.deleteRecursively();
+        const auto w = p->renderAudio (dir), m = p->renderMidi (dir);
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (w));
+        expect (r != nullptr && std::abs (r->lengthInSamples / r->sampleRate - 12.0 * 60.0 / p->hostBpm()) < 0.01, "AUDIO drag: just the 3 marked bars (" + juce::String (r ? r->lengthInSamples / r->sampleRate : 0.0, 2) + " s)");
+        juce::MidiFile mf; juce::FileInputStream in (m); mf.readFrom (in);
+        int notes = 0, crashes = 0; double firstTick = 1.0e9, lastTick = 0.0;
+        if (mf.getNumTracks() > 0) for (auto* ev : *mf.getTrack (0)) if (ev->message.isNoteOn()) { ++notes; crashes += ev->message.getNoteNumber() == 49; firstTick = juce::jmin (firstTick, ev->message.getTimeStamp()); lastTick = juce::jmax (lastTick, ev->message.getTimeStamp()); }
+        int inRange = 0; for (auto& e : p->uiPlan().events) inRange += e.ppq >= 12.0 - 1.0e-9 && e.ppq < 24.0 - 1.0e-9;
+        expect (notes == inRange && firstTick == 0.0 && lastTick < 12.0 * 960 && crashes == 2, "MIDI drag: " + juce::String (notes) + " notes = the hits from bar 4 to 7 (2 bar crashes), starting at 0, nothing at the drop");
+        // markers + LENGTH: they stay against the drop; double-click (full) resets them; RESET too
+        p->setParam ("length", 4);   // 16 bars
+        expect (std::abs (p->uiPlan().markFrom - 44.0) < 1.0e-9 && std::abs (p->uiPlan().markTo - 56.0) < 1.0e-9, "LENGTH 16: the markers stay the same distance from the drop");
+        p->setParam ("length", 3);
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); });
+        expect (! p->isEdited() && ! p->uiPlan().trimmed(), "markers back to the full build (and nothing else edited: not EDITED)");
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+        p->resetEdits();
+        expect (! p->uiPlan().trimmed(), "RESET resets the markers too");
+        // the demo: bars 4 to 8 of the tech house build vs the whole build
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+        auto trimmed = p->renderOffline (44100.0, bpm, 12.0, 40.0, true);
+        writeWav (outDir.getChildFile ("edit-3 - tech house bars 4 to 8 (markers).wav"), trimmed, 44100.0);
+    }
+
+    std::printf ("\n-- save / load --\n");
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (4);
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, 4.0); });
+        edit (*p, [] (Edits& x, const Plan& g) { return setRate (x, g, 1u << snare, 8.0, 16.0, 8); });
+        edit (*p, [] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 9.0 } }, -7.3f); });
+        edit (*p, [] (Edits& x, const Plan& g) { return deleteHits (x, g, { { crash, g.len } }); });
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 4.0, 28.0); });
+        const auto a = p->renderOffline (rate, 145.0, 0.0, 34.0, true);
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto q = makeProc (hz::LicenceInfo::pro, rate);
+        q->setStateInformation (mb.getData(), (int) mb.getSize());
+        expect (q->isEdited() && sameAudio (a, q->renderOffline (rate, 145.0, 0.0, 34.0, true)), "edits + markers come back with the session: bit-identical render");
+        expect (std::abs (q->uiPlan().markFrom - 4.0) < 1.0e-9 && std::abs (q->uiPlan().markTo - 28.0) < 1.0e-9, "markers come back (4 - 28)");
+        // a session without edits (1.1 / 1.2, or after RESET) loads as the plain roll and clears any edits
+        auto plain = makeProc (hz::LicenceInfo::pro, rate);
+        plain->applyStyle (4);
+        juce::MemoryBlock pb; plain->getStateInformation (pb);
+        expect (! juce::String::fromUTF8 ((const char*) pb.getData(), (int) pb.getSize()).contains ("Edits"), "an unedited session saves no edit layer (same state as 1.2)");
+        q->setStateInformation (pb.getData(), (int) pb.getSize());
+        expect (! q->isEdited() && ! q->canUndoEdit(), "loading an unedited session: no edits, nothing to undo");
+        // free: can't edit; an edited session keeps its edits but plays the style until the upgrade
+        auto f = makeProc (hz::LicenceInfo::none, rate);
+        expect (! f->canEdit() && ! f->edit ([] (Edits& x, const Plan& g) { return addHit (x, g, snare, 0.25); }) && ! f->isEdited(), "free: editing needs the upgrade");
+        f->setStateInformation (mb.getData(), (int) mb.getSize());
+        auto fFree = makeProc (hz::LicenceInfo::none, rate);
+        fFree->setStateInformation (mb.getData(), (int) mb.getSize());
+        fFree->setStateInformation (pb.getData(), (int) pb.getSize());
+        expect (f->usesUpgradeSettings() && f->isEdited(), "free: the edits stay in the session (upgrade settings)");
+        expect (sameAudio (f->renderOffline (rate, 145.0, 0.0, 34.0, false), fFree->renderOffline (rate, 145.0, 0.0, 34.0, false)), "free: they don't play (the free roll plays)");
+        hz::LicenceInfo li; li.kind = hz::LicenceInfo::pro; f->setLicenceInfo (li);
+        expect (sameAudio (a, f->renderOffline (rate, 145.0, 0.0, 34.0, true)), "after the upgrade the same session plays the edits");
+    }
+
+    std::printf ("\n-- never a 4/4 kick after the drop (unless you draw one) --\n");
+    {
+        bool none = true; juce::String bad;
+        for (int st = 0; st < numStyles; ++st)
+        {
+            auto p = makeProc (hz::LicenceInfo::pro, rate);
+            p->applyStyle (st);
+            const double L = p->uiPlan().len;
+            // edits on the other lanes, a kick added before the drop, a marker move
+            edit (*p, [L] (Edits& x, const Plan& g) { return setRate (x, g, (1u << snare) | (1u << clap), L - 4.0, L, 32) > 0; });
+            edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, 1.0); });
+            std::vector<HitKey> k { { kick, 1.0 } };
+            edit (*p, [&k] (Edits& x, const Plan& g) { return moveHits (x, g, k, 1000.0); });   // dragged far right: stops on the drop
+            for (auto& e : p->uiPlan().events) if (e.slot == kick && e.ppq > L + 1.0e-9) { none = false; bad << styles[st].name << " "; }
+            const auto a = p->renderOffline (rate, styles[st].bpm, 0.0, L + 8.0, true);
+            int kicksAfter = 0; for (auto& e : p->uiPlan().events) kicksAfter += e.slot == kick && e.ppq >= L - 1.0e-9;
+            none &= kicksAfter <= 1;   // at most the one DROP HIT
+            juce::ignoreUnused (a);
+        }
+        expect (none, "every style + edits: no kick after the drop, at most one on it " + bad);
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (0);
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, g.len + 4.0); });   // clamped onto the drop
+        int onDrop = 0, after = 0; for (auto& e : p->uiPlan().events) if (e.slot == kick) { onDrop += std::abs (e.ppq - 32.0) < 1.0e-9; after += e.ppq > 32.0 + 1.0e-9; }
+        expect (onDrop == 1 && after == 0, "a kick drawn past the drop lands on the drop (the editor ends there)");
+        // you CAN draw your own 1/4 kicks if you want them (SET STEP 1/4 on the kick lane)
+        edit (*p, [] (Edits& x, const Plan& g) { return setRate (x, g, 1u << kick, 16.0, 24.0, 4) > 0; });
+        expect (laneOf (p->uiPlan(), kick).size() > laneOf (p->genPlan(), kick).size() && hasHit (p->uiPlan(), kick, 17.0), "drawn 1/4 kicks play (only because you drew them)");
+    }
+
+    std::printf ("\n-- review WAVs --\n");
+    {
+        // the tech house roll as the style makes it, and edited: a 1/16T bar, a kick drawn on 1 and 3 of bar 6, the
+        // snare on beat 4 of bar 7 pushed louder, two hits removed before the 1/32 run
+        auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
+        p->applyStyle (0);
+        auto orig = p->renderOffline (44100.0, bpm, -4.0, 40.0, true);
+        edit (*p, [] (Edits& x, const Plan& g) { return setRate (x, g, 1u << snare, 16.0, 20.0, 24) > 0; });
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, 20.0) && addHit (x, g, kick, 22.0); });
+        edit (*p, [] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 27.0 } }, 6.0f); });
+        edit (*p, [] (Edits& x, const Plan& g) { return deleteHits (x, g, { { snare, 23.5 }, { snare, 23.75 } }); });
+        auto edited = p->renderOffline (44100.0, bpm, -4.0, 40.0, true);
+        writeWav (outDir.getChildFile ("edit-1 - tech house as the style makes it.wav"), orig, 44100.0);
+        writeWav (outDir.getChildFile ("edit-2 - tech house edited.wav"), edited, 44100.0);
+        expect (! sameAudio (orig, edited), "review WAVs written (original vs edited)");
+    }
+}
+
 // ── UI snapshots ─────────────────────────────────────────────────────────────
 static void snapshots (const juce::File& outDir)
 {
@@ -911,6 +1213,29 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-8c-drum-finder-free.png", hz::LicenceInfo::none, nullptr, finderShot (snare, false));
     snap ("ui-16-hard-house.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (4); });
     snap ("ui-17-tech-house-kick-menu-closed.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (0); p.selectedSlot = 3; });
+    // 1.3 NOTE EDITOR
+    snap ("ui-18-notes-tech-house.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (0); });
+    snap ("ui-19-notes-hard-house.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (4); });
+    auto editedSetup = [] (APP& p)
+    {
+        p.applyStyle (0);
+        p.edit ([] (Edits& x, const Plan& g) { return setRate (x, g, 1u << snare, 16.0, 20.0, 24) > 0; });
+        p.edit ([] (Edits& x, const Plan& g) { return addHit (x, g, kick, 20.0) && addHit (x, g, kick, 22.0); });
+        p.edit ([] (Edits& x, const Plan& g) { return changeLevel (x, g, { { snare, 27.0 } }, 6.0f); });
+        p.edit ([] (Edits& x, const Plan& g) { return deleteHits (x, g, { { snare, 23.5 }, { snare, 23.75 } }); });
+        p.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+    };
+    snap ("ui-20-notes-edited-bars-4-to-8.png", hz::LicenceInfo::pro, editedSetup);
+    snap ("ui-21-notes-edited-step-pills.png", hz::LicenceInfo::pro, editedSetup, [] (AutoRollAudioProcessorEditor& e)
+    {
+        e.notes().selectRange (1u << snare, 24.0, 28.0);   // bar 7 of the snare selected: STEP pills show
+    });
+    snap ("ui-22-notes-markers-4-to-7.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (0);
+        p.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+    });
+    snap ("ui-23-notes-free.png", hz::LicenceInfo::none, [] (APP& p) { p.applyStyle (0); });
 }
 
 // ── Golden renders: the original 5 styles must render bit-identically forever (old sessions sound the same) ──
@@ -1154,7 +1479,7 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     if (argc < 2) { std::printf ("usage: AutoRollTest <outdir> [quick] | ui <outdir> | demos <outdir>\n"); return 2; }
     const juce::String mode (argv[1]);
-    const bool sub = mode == "ui" || mode == "demos" || mode == "styles" || mode == "golden" || mode == "render";
+    const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "styles" || mode == "golden" || mode == "render";
     const juce::File outDir (sub ? juce::File::getCurrentWorkingDirectory().getChildFile (argc > 2 ? argv[2] : ".")
                                  : juce::File::getCurrentWorkingDirectory().getChildFile (mode));
     if (mode != "render") outDir.createDirectory();
@@ -1192,6 +1517,7 @@ int main (int argc, char** argv)
         return 0;
     }
     if (mode == "demos") { demos (outDir); return hztest::failures == 0 ? 0 : 1; }
+    if (mode == "edit") { editTests (outDir); std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1; }
 
     planTests();
     planTests11();
@@ -1200,6 +1526,7 @@ int main (int argc, char** argv)
     clickTests();
     processorTests (outDir);
     styleTests();
+    editTests (outDir);
     demos (outDir);
     cpuTest();
     if (argc < 3 || juce::String (argv[2]) != "quick") snapshots (outDir);

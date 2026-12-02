@@ -303,159 +303,755 @@ void DragKey::mouseDrag (const juce::MouseEvent& e)
     if (f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
 }
 
-// ── Timeline ─────────────────────────────────────────────────────────────────
+// ── Timeline + NOTE EDITOR (1.3) ─────────────────────────────────────────────
+namespace
+{
+// top to bottom: cymbal on top, kick at the bottom (like a drum map)
+const int laneOrder[] = { crash, snare, clap, fill, kick };
+const char* const laneNames[] = { "SNARE", "CLAP", "CRASH", "KICK", "PERC" };   // by slot
+juce::Colour slotColour (int slot, int rollSlot)
+{
+    if (slot == rollSlot) return Pal::accent;
+    switch (slot)
+    {
+        case clap:  return LaneCol::forLane (1);
+        case crash: return LaneCol::forLane (5);
+        case kick:  return LaneCol::forLane (0);
+        case fill:  return LaneCol::forLane (13);
+        default:    return LaneCol::forLane (2);
+    }
+}
+void pill (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& t, bool hot, bool enabled = true, bool lit = false)
+{
+    const auto c = Pal::accent.withAlpha (enabled ? 1.0f : 0.35f);
+    g.setColour (c.withAlpha (lit ? 0.32f : hot ? 0.25f : 0.1f));
+    g.fillRoundedRectangle (r, r.getHeight() / 2);
+    g.setColour (c.withAlpha (enabled ? 0.75f : 0.3f));
+    g.drawRoundedRectangle (r.reduced (0.5f), r.getHeight() / 2, 1.0f);
+    g.setFont (Fonts::led (11.0f, 0.06f));
+    g.setColour (c);
+    g.drawText (t, r, juce::Justification::centred, false);
+}
+float levelOf (float gain) { return juce::jlimit (0.0f, 1.0f, 1.0f + juce::Decibels::gainToDecibels (gain, -30.0f) / 30.0f); }
+}
+
+juce::String Timeline::rateName (int div)
+{
+    switch (div)
+    {
+        case 2: return "1/2"; case 4: return "1/4"; case 8: return "1/8"; case 16: return "1/16"; case 32: return "1/32"; case 64: return "1/64";
+        case 12: return "1/8T"; case 24: return "1/16T"; case 48: return "1/32T"; default: return "1/" + juce::String (div);
+    }
+}
+
+Timeline::Timeline (AutoRollAudioProcessorEditor& e) : ed (e) { setWantsKeyboardFocus (true); }
+
+bool Timeline::locked() const { return ! ed.proc.canEdit(); }
+void Timeline::openPro() { ed.openPro ("EDITING THE NOTES IS IN THE UPGRADE"); }
+double Timeline::gridQ() const { return 4.0 / juce::jmax (1, ed.proc.uiGrid); }
+
+void Timeline::flash (const juce::String& t, bool warn)
+{
+    flashText = t; flashWarn = warn;
+    flashUntil = juce::Time::getMillisecondCounterHiRes() + 2800.0;
+    repaint();
+}
+
+void Timeline::layout()
+{
+    const auto& plan = ed.proc.uiPlan();
+    len = plan.len; bpb = plan.s.beatsPerBar;
+    from = 0.0; to = len + 0.5 * bpb;
+    inner = getLocalBounds().toFloat().reduced (16.0f, 10.0f);
+    headR = inner.withHeight (16.0f);
+    toolsR = inner.withTrimmedTop (19.0f).withHeight (14.0f);
+    rulerR = inner.withTrimmedTop (36.0f).withHeight (13.0f).withTrimmedLeft (54.0f);
+    lanesR = inner.withTrimmedTop (51.0f);
+    resetR = { headR.getRight() - 56.0f, headR.getY(), 56.0f, 16.0f };
+    redoR = resetR.translated (-52.0f, 0.0f).withWidth (48.0f);
+    undoR = redoR.translated (-52.0f, 0.0f);
+    gridR = { undoR.getX() - 86.0f, headR.getY(), 82.0f, 16.0f };
+    // the roll lane is twice as tall as the others
+    const int rollSlot = rollVoice (plan.s);
+    float unit = lanesR.getHeight() / (float) (numSlots + 1), y = lanesR.getY();
+    for (int s : laneOrder)
+    {
+        const float h = unit * (s == rollSlot ? 2.0f : 1.0f);
+        laneR[(size_t) s] = { lanesR.getX(), y, lanesR.getWidth(), h };
+        y += h;
+    }
+    if (selFrom < selTo)
+    {
+        float x = toolsR.getX() + 150.0f;
+        for (int i = 0; i < numRates; ++i) { rateR[(size_t) i] = { x, toolsR.getY(), 46.0f, 14.0f }; x += 50.0f; }
+    }
+    else for (auto& r : rateR) r = {};
+}
+
+float Timeline::xAt (double ppq) const
+{
+    const float x0 = lanesR.getX() + 54.0f, w = lanesR.getRight() - x0;
+    return x0 + (float) ((ppq - from) / juce::jmax (1.0e-9, to - from)) * w;
+}
+
+double Timeline::ppqAt (float x) const
+{
+    const float x0 = lanesR.getX() + 54.0f, w = lanesR.getRight() - x0;
+    return from + (double) (x - x0) / juce::jmax (1.0f, w) * (to - from);
+}
+
+int Timeline::laneAt (float y) const
+{
+    for (int s = 0; s < numSlots; ++s) if (y >= laneR[(size_t) s].getY() && y < laneR[(size_t) s].getBottom()) return s;
+    return -1;
+}
+
+bool Timeline::isSelected (int slot, double ppq) const
+{
+    for (auto& k : selected) if (k.slot == slot && std::abs (k.ppq - ppq) < keyTol) return true;
+    return false;
+}
+
+void Timeline::selectRange (unsigned lanes, double a, double b)
+{
+    selLanes = lanes; selFrom = juce::jmin (a, b); selTo = juce::jmax (a, b);
+    selected.clear();
+    for (auto& e : ed.proc.uiPlan().events)
+        if ((lanes & (1u << e.slot)) && e.ppq >= selFrom - keyTol && e.ppq < selTo - keyTol) selected.push_back ({ e.slot, e.ppq });
+    repaint();
+}
+
+Timeline::Hit Timeline::hitTest (juce::Point<float> pt) const
+{
+    Hit h;
+    if (gridR.contains (pt)) { h.zone = pillGrid; return h; }
+    if (undoR.contains (pt)) { h.zone = pillUndo; return h; }
+    if (redoR.contains (pt)) { h.zone = pillRedo; return h; }
+    if (resetR.contains (pt)) { h.zone = pillReset; return h; }
+    for (int i = 0; i < numRates; ++i) if (rateR[(size_t) i].contains (pt)) { h.zone = pillRate; h.index = i; return h; }
+    const auto& plan = ed.proc.uiPlan();
+    if (rulerR.expanded (0.0f, 3.0f).contains (pt))
+    {
+        const float xs = xAt (plan.markFrom), xe = xAt (plan.markTo);
+        if (std::abs (pt.x - xe) <= 7.0f) { h.zone = markerEnd; return h; }
+        if (std::abs (pt.x - xs) <= 7.0f) { h.zone = markerStart; return h; }
+        h.zone = ruler; h.ppq = ppqAt (pt.x);
+        return h;
+    }
+    const int slot = laneAt (pt.y);
+    if (slot < 0 || pt.x < xAt (from) - 4.0f) return h;
+    h.slot = slot; h.ppq = juce::jlimit (0.0, len, ppqAt (pt.x));
+    float best = 5.0f;
+    for (auto& e : plan.events)
+    {
+        if (e.slot != slot) continue;
+        const float d = std::abs (xAt (e.ppq) - pt.x);
+        if (d <= best) { best = d; h.zone = hit; h.ppq = e.ppq; }
+    }
+    if (h.zone != hit) h.zone = lane;
+    return h;
+}
+
+void Timeline::mouseMove (const juce::MouseEvent& e)
+{
+    const auto h = hitTest (e.position);
+    if (h.zone != hover.zone || h.slot != hover.slot || std::abs (h.ppq - hover.ppq) > 1.0e-6 || h.index != hover.index) { hover = h; repaint(); }
+    setMouseCursor (h.zone == markerStart || h.zone == markerEnd ? juce::MouseCursor::LeftRightResizeCursor
+                    : h.zone == none ? juce::MouseCursor::NormalCursor : juce::MouseCursor::PointingHandCursor);
+}
+
+void Timeline::deleteSelection()
+{
+    if (selected.empty()) return;
+    auto keys = selected;
+    if (ed.proc.edit ([keys] (Edits& x, const Plan& g) { return deleteHits (x, g, keys); }))
+        message (juce::String ((int) keys.size()) + (keys.size() == 1 ? " HIT REMOVED" : " HITS REMOVED"));
+    selected.clear();
+    repaint();
+}
+
+void Timeline::showGridMenu()
+{
+    juce::PopupMenu m;
+    m.setLookAndFeel (&ed.getLookAndFeel());
+    const int cur = ed.proc.uiGrid;
+    for (int i = 0; i < numRates; ++i)
+    {
+        if (i == 5) m.addSeparator();
+        const int d = rateDiv (i);
+        m.addItem (d, "Grid " + rateName (d) + (i == 2 ? "  (new hits land on this)" : ""), true, cur == d);
+    }
+    juce::Component::SafePointer<Timeline> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (gridR.toNearestInt())), [safe] (int r)
+    {
+        if (safe == nullptr || r <= 0) return;
+        safe->ed.proc.uiGrid = r;
+        safe->repaint();
+    });
+}
+
+void Timeline::mouseDown (const juce::MouseEvent& e)
+{
+    grabKeyboardFocus();
+    layout();
+    press = hitTest (e.position);
+    drag = dragNone; gesturePushed = false; movedBy = 0.0;
+    auto& proc = ed.proc;
+    const bool right = e.mods.isPopupMenu();
+    const bool needsEdit = press.zone != none && press.zone != pillGrid;
+    if (needsEdit && locked()) { openPro(); press = {}; return; }
+    switch (press.zone)
+    {
+        case pillGrid: showGridMenu(); break;
+        case pillUndo: if (proc.undoEdit()) { selected.clear(); message ("UNDONE"); } else message ("NOTHING TO UNDO", true); ed.refreshAll(); break;
+        case pillRedo: if (proc.redoEdit()) { selected.clear(); message ("REDONE"); } else message ("NOTHING TO REDO", true); ed.refreshAll(); break;
+        case pillReset:
+            if (proc.resetEdits()) { clearSelection(); message ("BACK TO THE STYLE (UNDO BRINGS YOUR EDITS BACK)"); }
+            else message ("NOTHING EDITED YET", true);
+            break;
+        case pillRate:
+        {
+            const int div = rateDiv (press.index);
+            const unsigned lanes = selLanes; const double a = selFrom, b = selTo;
+            int made = 0;
+            if (proc.edit ([&] (Edits& x, const Plan& g) { made = setRate (x, g, lanes, a, b, div); return made > 0; }))
+            {
+                selectRange (lanes, a, b);
+                message ("STEPS " + rateName (div) + ": " + juce::String (made) + " HITS");
+            }
+            break;
+        }
+        case markerStart: case markerEnd: drag = dragMarker; break;
+        case ruler:
+        {
+            // click a bar: select that bar of the roll (then pick a STEP)
+            const double b0 = std::floor (juce::jlimit (0.0, len - 1.0e-6, press.ppq) / bpb) * bpb;
+            selectRange (1u << rollVoice (proc.uiPlan().s), b0, juce::jmin (len, b0 + bpb));
+            break;
+        }
+        case hit:
+        {
+            const bool toggle = e.mods.isShiftDown() || e.mods.isCommandDown();
+            if (right)
+            {
+                if (! isSelected (press.slot, press.ppq)) selected = { { press.slot, press.ppq } };
+                const int slot = press.slot;
+                juce::PopupMenu m;
+                m.setLookAndFeel (&ed.getLookAndFeel());
+                m.addItem (1, "Remove");
+                m.addItem (2, "Louder (+3 dB)");
+                m.addItem (3, "Softer (-3 dB)");
+                m.addSeparator();
+                m.addItem (4, juce::String ("Reset the ") + laneNames[slot] + " lane to the style", proc.currentEdits() != nullptr && proc.currentEdits()->edited[(size_t) slot]);
+                juce::Component::SafePointer<Timeline> safe (this);
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, slot] (int r)
+                {
+                    if (safe == nullptr) return;
+                    auto keys = safe->selected;
+                    if (r == 1) safe->deleteSelection();
+                    if (r == 2 || r == 3) safe->ed.proc.edit ([keys, r] (Edits& x, const Plan& g) { return changeLevel (x, g, keys, r == 2 ? 3.0f : -3.0f); });
+                    if (r == 4) { safe->ed.proc.edit ([slot] (Edits& x, const Plan&) { return resetLane (x, slot); }); safe->selected.clear(); }
+                    safe->repaint();
+                });
+                press = {};
+                break;
+            }
+            if (toggle)
+            {
+                if (isSelected (press.slot, press.ppq))
+                    selected.erase (std::remove_if (selected.begin(), selected.end(), [this] (const HitKey& k) { return k.slot == press.slot && std::abs (k.ppq - press.ppq) < keyTol; }), selected.end());
+                else selected.push_back ({ press.slot, press.ppq });
+            }
+            else if (! isSelected (press.slot, press.ppq)) { selected = { { press.slot, press.ppq } }; selFrom = selTo = -1.0; selLanes = 0; }
+            drag = dragPending;
+            pressPpq = press.ppq; lastY = e.position.y;
+            if (! proc.getEngine().uiActive.load()) proc.previewSlot (press.slot);
+            break;
+        }
+        case lane:
+            if (right)
+            {
+                const int slot = press.slot;
+                juce::PopupMenu m;
+                m.setLookAndFeel (&ed.getLookAndFeel());
+                m.addItem (1, juce::String ("Select the whole ") + laneNames[slot] + " lane");
+                m.addItem (2, juce::String ("Clear the ") + laneNames[slot] + " lane");
+                m.addItem (3, juce::String ("Reset the ") + laneNames[slot] + " lane to the style", proc.currentEdits() != nullptr && proc.currentEdits()->edited[(size_t) slot]);
+                juce::Component::SafePointer<Timeline> safe (this);
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe, slot] (int r)
+                {
+                    if (safe == nullptr) return;
+                    if (r == 1) safe->selectRange (1u << slot, 0.0, safe->len + 1.0e-3);
+                    if (r == 2) { safe->selectRange (1u << slot, 0.0, safe->len + 1.0e-3); safe->deleteSelection(); safe->clearSelection(); }
+                    if (r == 3) { safe->ed.proc.edit ([slot] (Edits& x, const Plan&) { return resetLane (x, slot); }); safe->clearSelection(); }
+                    safe->repaint();
+                });
+                press = {};
+                break;
+            }
+            drag = dragPending;
+            boxA = boxB = e.position;
+            break;
+        case none: clearSelection(); break;
+        default: break;
+    }
+    repaint();
+}
+
+void Timeline::mouseDrag (const juce::MouseEvent& e)
+{
+    auto& proc = ed.proc;
+    if (drag == dragPending)
+    {
+        if (e.getDistanceFromDragStart() < 3) return;
+        if (press.zone == hit)
+        {
+            const auto d = e.getOffsetFromDragStart();
+            drag = (e.mods.isAltDown() || std::abs (d.y) > std::abs (d.x)) ? dragLevel : dragMove;
+        }
+        else if (press.zone == lane) drag = dragBox;
+    }
+    if (drag == dragMove && ! selected.empty())
+    {
+        double target = pressPpq + (ppqAt (e.position.x) - ppqAt (e.mouseDownPosition.x));
+        if (! e.mods.isShiftDown()) target = snap (target, gridQ());   // SHIFT: off the grid
+        const double delta = (target - pressPpq) - movedBy;
+        if (std::abs (delta) > 1.0e-9)
+        {
+            auto keys = selected;
+            const double before = keys.front().ppq;
+            if (proc.edit ([&keys, delta] (Edits& x, const Plan& g) { return moveHits (x, g, keys, delta); }, ! gesturePushed))
+            {
+                gesturePushed = true;
+                movedBy += keys.front().ppq - before;
+                selected = keys;
+            }
+        }
+    }
+    else if (drag == dragLevel && ! selected.empty())
+    {
+        const float dDb = (lastY - e.position.y) * 0.25f;   // 0.25 dB a pixel: the whole range in 120 px
+        lastY = e.position.y;
+        auto keys = selected;
+        if (std::abs (dDb) > 1.0e-4f && proc.edit ([keys, dDb] (Edits& x, const Plan& g) { return changeLevel (x, g, keys, dDb); }, ! gesturePushed))
+            gesturePushed = true;
+    }
+    else if (drag == dragBox)
+    {
+        boxB = e.position;
+        const auto box = juce::Rectangle<float> (boxA, boxB);
+        unsigned lanes = 0;
+        for (int s = 0; s < numSlots; ++s) if (laneR[(size_t) s].intersects (box) || laneR[(size_t) s].contains (box.getCentre())) lanes |= 1u << s;
+        double a = juce::jlimit (0.0, len, ppqAt (box.getX())), b = juce::jlimit (0.0, len, ppqAt (box.getRight()));
+        if (! e.mods.isShiftDown()) { a = snap (a, gridQ()); b = snap (b, gridQ()); }
+        if (b >= len - gridQ() * 0.5) b = len + 1.0e-3;   // to the drop: the drop hits too
+        if (b - a > 1.0e-6) selectRange (lanes, a, b);
+        else { selected.clear(); selFrom = selTo = -1.0; }
+    }
+    else if (drag == dragMarker)
+    {
+        const auto& plan = proc.uiPlan();
+        double t = juce::jlimit (0.0, len, ppqAt (e.position.x));
+        const double q = e.mods.isCommandDown() ? gridQ() : e.mods.isShiftDown() ? 1.0 : bpb;   // bars; SHIFT beats; CMD the grid
+        t = snap (t, q);
+        const bool isStart = press.zone == markerStart;
+        const double a = isStart ? t : plan.markFrom, b = isStart ? plan.markTo : t;
+        if (proc.edit ([a, b] (Edits& x, const Plan& g) { return setMarkers (x, g.len, a, b); }, ! gesturePushed)) gesturePushed = true;
+    }
+    repaint();
+}
+
+void Timeline::mouseUp (const juce::MouseEvent& e)
+{
+    auto& proc = ed.proc;
+    if (drag == dragPending && press.zone == lane && ! e.mods.isPopupMenu())
+    {
+        const int slot = press.slot;
+        const double t = juce::jlimit (0.0, len, e.mods.isShiftDown() ? press.ppq : snap (press.ppq, gridQ()));
+        if (proc.edit ([slot, t] (Edits& x, const Plan& g) { return addHit (x, g, slot, t); }))
+        {
+            selected = { { slot, t } }; selFrom = selTo = -1.0; selLanes = 0;
+            if (! proc.getEngine().uiActive.load()) proc.previewSlot (slot);
+        }
+        else clearSelection();
+    }
+    else if (drag == dragPending && press.zone == hit && ! e.mods.isShiftDown() && ! e.mods.isCommandDown())
+        selected = { { press.slot, press.ppq } };
+    if (drag == dragMarker && gesturePushed)
+    {
+        const auto& plan = proc.uiPlan();
+        message (plan.trimmed() ? "PLAYS " + juce::String (plan.markTo - plan.markFrom, 2).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BEATS BETWEEN THE MARKERS"
+                                : juce::String ("THE WHOLE BUILD PLAYS"));
+    }
+    drag = dragNone; press = {};
+    repaint();
+}
+
+void Timeline::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    layout();
+    const auto h = hitTest (e.position);
+    if (h.zone == none || h.zone == pillGrid) return;
+    if (locked()) return;   // mouseDown already opened the upgrade panel
+    auto& proc = ed.proc;
+    if (h.zone == hit)
+    {
+        selected = { { h.slot, h.ppq } };
+        deleteSelection();
+    }
+    else if (h.zone == ruler || h.zone == markerStart || h.zone == markerEnd)
+    {
+        if (proc.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); })) message ("MARKERS RESET: THE WHOLE BUILD PLAYS");
+        clearSelection();
+    }
+    repaint();
+}
+
+bool Timeline::keyPressed (const juce::KeyPress& k)
+{
+    auto& proc = ed.proc;
+    const auto mods = k.getModifiers();
+    if (mods.isCommandDown() && (k.getKeyCode() == 'Z' || k.getKeyCode() == 'z' || k.getKeyCode() == 'Y' || k.getKeyCode() == 'y'))
+    {
+        if (locked()) { openPro(); return true; }
+        const bool redo = mods.isShiftDown() || k.getKeyCode() == 'Y' || k.getKeyCode() == 'y';
+        if (redo ? proc.redoEdit() : proc.undoEdit()) { selected.clear(); message (redo ? "REDONE" : "UNDONE"); } else message (redo ? "NOTHING TO REDO" : "NOTHING TO UNDO", true);
+        ed.refreshAll();
+        return true;
+    }
+    if (k == juce::KeyPress::escapeKey) { clearSelection(); return true; }
+    if (mods.isCommandDown() && (k.getKeyCode() == 'A' || k.getKeyCode() == 'a'))
+    {
+        unsigned lanes = 0;
+        for (auto& e : proc.uiPlan().events) lanes |= 1u << e.slot;
+        selectRange (lanes, 0.0, len + 1.0e-3);
+        return true;
+    }
+    if (selected.empty()) return false;   // the arrows go to the editor (sounds / slots)
+    if (locked()) { openPro(); return true; }
+    if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) { deleteSelection(); return true; }
+    if (k == juce::KeyPress::leftKey || k == juce::KeyPress::rightKey)
+    {
+        auto keys = selected;
+        const double d = (k == juce::KeyPress::rightKey ? 1.0 : -1.0) * gridQ();
+        if (proc.edit ([&keys, d] (Edits& x, const Plan& g) { return moveHits (x, g, keys, d); })) selected = keys;
+        repaint();
+        return true;
+    }
+    if (k == juce::KeyPress::upKey || k == juce::KeyPress::downKey)
+    {
+        auto keys = selected;
+        const float d = k == juce::KeyPress::upKey ? 1.5f : -1.5f;
+        proc.edit ([keys, d] (Edits& x, const Plan& g) { return changeLevel (x, g, keys, d); });
+        repaint();
+        return true;
+    }
+    return false;
+}
+
 void Timeline::paint (juce::Graphics& g)
 {
     const auto r = getLocalBounds().toFloat();
     drawScreen (g, r);
     auto& proc = ed.proc;
+    layout();
     const auto& plan = proc.uiPlan();
-    const double bpb = plan.s.beatsPerBar;
-    const double from = -1.0 * bpb, to = plan.len + 2.0 * bpb;
-    const auto in = r.reduced (16.0f, 12.0f);
-    const float top = in.getY() + 24.0f, bottom = in.getBottom() - 36.0f, hitsH = bottom - top;
-    auto X = [&] (double rel) { return in.getX() + (float) ((rel - from) / (to - from)) * in.getWidth(); };
     const bool atBarMode = (int) std::lround (proc.param ("trigger")) == atBar;
     const int dropBar = (int) std::lround (proc.param ("dropBar"));
+    const int rollSlot = rollVoice (plan.s);
+    const auto* edits = proc.canEdit() ? proc.currentEdits() : nullptr;
+    const bool edited = edits != nullptr && edits->any();
+    const bool isLocked = locked();
+    const float gx0 = xAt (0.0), gx1 = lanesR.getRight();
+    const float laneTop = lanesR.getY(), laneBot = lanesR.getBottom();
+    auto& eng = proc.getEngine();
+    const bool live = eng.uiActive.load();
+    const double rel = live ? eng.uiRel.load() : -1.0e9;
 
-    // roll + fill regions
-    g.setColour (Pal::accent.withAlpha (0.05f));
-    g.fillRect (juce::Rectangle<float>::leftTopRightBottom (X (0.0), top, X (plan.len), bottom));
+    // ── header: what the roll is + EDITED, then GRID / UNDO / REDO / RESET
+    {
+        const char* rn[] = { "1/2", "1/4", "1/8", "1/16", "1/32", "1/64" };
+        auto rname = [&] (int div, bool trip) { for (int i = 0, d = 2; i < 6; ++i, d *= 2) if (d == div) return juce::String (rn[i]) + (trip && div >= 8 ? "T" : ""); return juce::String ("?"); };
+        const int endDiv = juce::jmax (plan.s.startDiv, plan.s.endDiv);
+        juce::String head = "ROLL " + juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " BAR  " : " BARS  ")
+                          + rname (plan.s.startDiv, plan.s.triplet == tripletAll) + " > " + rname (endDiv, plan.s.triplet != tripletOff)
+                          + (plan.s.curveType == smooth ? "  SMOOTH  " : "  STEPS  ") + juce::String (plan.rollHits) + " HITS"
+                          + (plan.s.voice == clap ? "  ON CLAP" : plan.s.voice == fill ? "  ON PERC" : "");
+        if (! atBarMode) head = "MIDI NOTE STARTS IT  " + head.fromFirstOccurrenceOf ("ROLL ", false, false);
+        g.setFont (Fonts::led (12.0f, 0.06f));
+        g.setColour (Pal::silkMid);
+        const float hw = textWidth (Fonts::led (12.0f, 0.06f), head);
+        g.drawText (head, headR.withWidth (hw + 4.0f), juce::Justification::centredLeft);
+        if (edited)
+        {
+            g.setFont (Fonts::led (12.0f, 0.12f));
+            glowText (g, "EDITED", headR.withX (headR.getX() + hw + 14.0f).withWidth (70.0f), juce::Justification::centredLeft, Pal::accent);
+        }
+        if (isLocked) padlock (g, { gridR.getX() - 16.0f, headR.getY() + 2.0f, 9.0f, 12.0f }, Pal::silkLo);
+        pill (g, gridR, "GRID " + rateName (proc.uiGrid), hover.zone == pillGrid);
+        pill (g, undoR, "UNDO", hover.zone == pillUndo, ! isLocked && proc.canUndoEdit());
+        pill (g, redoR, "REDO", hover.zone == pillRedo, ! isLocked && proc.canRedoEdit());
+        pill (g, resetR, "RESET", hover.zone == pillReset, ! isLocked && edited, edited);
+    }
+
+    // ── tools row: STEP pills for a selected stretch, else the curves' legend + a hint (or a message)
+    {
+        g.setFont (Fonts::led (10.5f, 0.06f));
+        if (selFrom < selTo)
+        {
+            juce::String what;
+            for (int s : laneOrder) if (selLanes & (1u << s)) what << (what.isEmpty() ? "" : "+") << laneNames[s];
+            const double span = juce::jmin (selTo, len) - selFrom;
+            glowText (g, "STEP " + what + " " + juce::String (span / bpb, 2).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + (std::abs (span - bpb) < 1.0e-6 ? " BAR" : " BARS"),
+                      toolsR.withWidth (146.0f), juce::Justification::centredLeft, Pal::accent);
+            for (int i = 0; i < numRates; ++i) pill (g, rateR[(size_t) i], rateName (rateDiv (i)), hover.zone == pillRate && hover.index == i, ! isLocked);
+        }
+        else
+        {
+            juce::String legend;
+            if (plan.s.filter > 0.0f) legend << (plan.s.filterMode == filterLowPass ? "LOW-PASS OPENS  " : "HIGH-PASS UP  ");
+            if (plan.s.pitch > 0.0f) legend << "- - PITCH +" << juce::String (plan.s.pitch, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") << " ST";
+            if (plan.s.crash && plan.s.crashBuild > 0) legend << "  1/4 CRASH";
+            if (plan.s.kick == kickRollEnd || plan.s.kick == kickRollHit) legend << "  KICK ROLL " << plan.s.kickRollBars << (plan.s.kickRollBars == 1 ? " BAR" : " BARS");
+            else if (plan.s.kick == kickBuild) legend << "  KICK BUILD";
+            g.setColour (Pal::silkLo);
+            g.drawText (legend, toolsR.withWidth (440.0f), juce::Justification::centredLeft);
+        }
+        juce::String right;
+        bool hot = false;
+        if (juce::Time::getMillisecondCounterHiRes() < flashUntil) { right = flashText; hot = true; }
+        else
+        {
+            const juce::String sn = hover.slot >= 0 ? juce::String (laneNames[hover.slot]) : juce::String();
+            switch (hover.zone)
+            {
+                case lane:   right = isLocked ? "EDITING IS IN THE UPGRADE" : "CLICK: ADD A " + sn + "   DRAG: SELECT A STRETCH"; break;
+                case hit:    right = isLocked ? "EDITING IS IN THE UPGRADE" : "DRAG: MOVE   UP / DOWN: LEVEL   DOUBLE-CLICK: REMOVE"; break;
+                case ruler:  right = "CLICK: SELECT THE BAR   DOUBLE-CLICK: RESET THE MARKERS"; break;
+                case markerStart: right = "DRAG: WHERE IT STARTS (SHIFT: BEATS)"; break;
+                case markerEnd:   right = "DRAG: WHERE IT ENDS (SHIFT: BEATS)"; break;
+                case pillGrid: right = "WHERE NEW HITS LAND"; break;
+                case pillReset: right = "BACK TO THE STYLE"; break;
+                case pillRate: right = "RE-FILL THE STRETCH AT " + rateName (rateDiv (hover.index)); break;
+                default: break;
+            }
+        }
+        if (right.isNotEmpty() && selFrom < selTo && ! hot) right = {};   // the step pills need the room
+        if (right.isNotEmpty())
+        {
+            const auto room = toolsR.withLeft (selFrom < selTo ? rateR[numRates - 1].getRight() + 10.0f : toolsR.getX() + 300.0f);
+            float f = 10.5f;
+            while (f > 8.5f && textWidth (Fonts::led (f, 0.06f), right) > room.getWidth()) f -= 0.5f;
+            g.setFont (Fonts::led (f, 0.06f));
+            if (hot) glowText (g, right, room, juce::Justification::centredRight, flashWarn ? Pal::warn : Pal::accent);
+            else { g.setColour (Pal::silkMid); g.drawText (right, room, juce::Justification::centredRight); }
+        }
+    }
+
+    // ── lanes: backgrounds + names
+    for (int s : laneOrder)
+    {
+        const auto lr = laneR[(size_t) s];
+        g.setColour (juce::Colours::white.withAlpha (s == rollSlot ? 0.035f : 0.018f));
+        g.fillRect (lr.withLeft (gx0).reduced (0.0f, 0.5f));
+        const bool laneEdited = edits != nullptr && edits->edited[(size_t) s];
+        g.setFont (Fonts::led (s == rollSlot ? 10.5f : 9.5f, 0.06f));
+        g.setColour (slotColour (s, rollSlot).withAlpha (hover.slot == s ? 1.0f : 0.75f));
+        g.drawText (laneNames[s], juce::Rectangle<float> (lr.getX(), lr.getY(), 50.0f, juce::jmin (lr.getHeight(), 14.0f)).withY (lr.getCentreY() - 7.0f), juce::Justification::centredLeft);
+        if (laneEdited)
+        {
+            g.setColour (Pal::accent);
+            g.fillEllipse (lr.getX() + 44.0f, lr.getCentreY() - 2.0f, 4.0f, 4.0f);
+        }
+    }
+
+    // ── grid: bars, beats and (if there's room) the GRID
+    {
+        const double gq = gridQ();
+        const float pxPerQ = (xAt (1.0) - xAt (0.0));
+        if (pxPerQ * gq >= 5.0f)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.035f));
+            for (double t = 0.0; t <= len + 1.0e-6; t += gq) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
+        }
+        if (pxPerQ >= 6.0f)
+        {
+            g.setColour (juce::Colours::white.withAlpha (0.06f));
+            for (double t = 0.0; t <= len + 1.0e-6; t += 1.0) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
+        }
+        const int nb = (int) std::round (len / bpb);
+        const int every = nb > 12 ? 2 : 1;
+        g.setFont (Fonts::led (10.0f, 0.04f));
+        for (int b = 0; b <= nb; ++b)
+        {
+            const float x = xAt (b * bpb);
+            g.setColour (juce::Colours::white.withAlpha (b == 0 || b == nb ? 0.22f : 0.12f));
+            g.fillRect (x, laneTop, 1.0f, laneBot - laneTop);
+            g.fillRect (x, rulerR.getBottom() - 4.0f, 1.0f, 4.0f);
+            if (b % every != 0 || b == nb) continue;
+            const juce::String label = atBarMode ? juce::String (dropBar - plan.s.lengthBars + b) : juce::String (b + 1);
+            g.setColour (Pal::silkLo);
+            const bool flag = std::abs (b * bpb - plan.markFrom) < 1.0e-6;   // clear of the START marker's flag
+            g.drawText (label, juce::Rectangle<float> (x + (flag ? 10.0f : 3.0f), rulerR.getY() - 1.0f, 30.0f, 12.0f), juce::Justification::centredLeft);
+        }
+    }
+
+    // ── the fill / gap
     if (plan.fillStart < plan.len)
     {
-        const auto fr = juce::Rectangle<float>::leftTopRightBottom (X (plan.fillStart), top, X (plan.len), bottom);
+        const auto fr = juce::Rectangle<float>::leftTopRightBottom (xAt (plan.fillStart), laneTop, xAt (plan.len), laneBot);
         if (plan.s.fill == fillGap)
         {
-            g.setColour (Pal::screen); g.fillRect (fr);
-            g.setColour (Pal::warn.withAlpha (0.35f));
-            for (float hx = fr.getX() - fr.getHeight(); hx < fr.getRight(); hx += 7.0f)
-                g.drawLine (juce::jmax (fr.getX(), hx), juce::jmin (fr.getBottom(), fr.getBottom() - (fr.getX() - hx)), juce::jmin (fr.getRight(), hx + fr.getHeight()),
-                            juce::jmax (fr.getY(), fr.getBottom() - (juce::jmin (fr.getRight(), hx + fr.getHeight()) - hx)), 1.0f);
+            g.saveState();
+            g.reduceClipRegion (fr.toNearestInt());
+            g.setColour (Pal::warn.withAlpha (0.22f));
+            for (float hx = fr.getX() - fr.getHeight(); hx < fr.getRight(); hx += 7.0f) g.drawLine (hx, fr.getBottom(), hx + fr.getHeight(), fr.getY(), 1.0f);
+            g.restoreState();
         }
-        else { g.setColour (Pal::warn.withAlpha (0.08f)); g.fillRect (fr); }
-        g.setFont (Fonts::led (11.0f, 0.06f));
+        else { g.setColour (Pal::warn.withAlpha (0.07f)); g.fillRect (fr); }
+        g.setFont (Fonts::led (9.5f, 0.06f));
         g.setColour (Pal::warn);
-        g.drawText (fillNames[juce::jlimit (0, 4, plan.s.fill)], juce::Rectangle<float> (fr.getX() - 40.0f, top - 18.0f, fr.getWidth() + 80.0f, 14.0f), juce::Justification::centred);
+        g.drawText (fillNames[juce::jlimit (0, 4, plan.s.fill)], juce::Rectangle<float> (fr.getX() - 40.0f, rulerR.getY() - 1.0f, fr.getWidth() + 80.0f, 12.0f), juce::Justification::centred);
     }
 
-    // bars
-    g.setFont (Fonts::led (10.5f, 0.04f));
-    for (int b = (int) std::ceil (from / bpb); b * bpb <= to + 1.0e-6; ++b)
+    // ── curves: filter (accent) and pitch (silk, dashed), faint, across the lanes
     {
-        const float x = X (b * bpb);
-        const bool drop = std::abs (b * bpb - plan.len) < 1.0e-6;
-        g.setColour (juce::Colours::white.withAlpha (drop ? 0.0f : (b == 0 ? 0.22f : 0.08f)));
-        g.drawVerticalLine ((int) x, top, bottom);
-        const int span = (int) ((to - from) / bpb);
-        const int every = span > 20 ? 4 : span > 10 ? 2 : 1;
-        if (((b % every) + every) % every != 0 && ! drop) continue;
-        juce::String label = atBarMode ? juce::String (dropBar - plan.s.lengthBars + b) : (b >= 0 ? "+" + juce::String (b) : juce::String (b));
-        g.setColour (Pal::silkLo);
-        g.drawText (label, juce::Rectangle<float> (x - 20.0f, bottom + 18.0f, 40.0f, 14.0f), juce::Justification::centred);
-    }
-
-    // curves: filter (accent) and pitch (silk), drawn over the roll
-    juce::Path filt, pit;
-    for (int i = 0; i <= 120; ++i)
-    {
-        const double rel = plan.len * i / 120.0 - (i == 120 ? 1.0e-6 : 0.0);
-        const float fx = X (rel);
-        // high-pass: the low-cut rising; low-pass: how open it is (150 Hz at the bottom, 20 kHz at the top)
-        const float fy = plan.s.filterMode == filterLowPass
-                           ? bottom - hitsH * (float) (std::log (plan.lowPassHz (rel) / 150.0f) / std::log (20000.0f / 150.0f))
-                           : bottom - hitsH * (float) (std::log (plan.filterHz (rel) / 20.0f) / std::log (60.0f));
-        const float py = bottom - hitsH * (float) (plan.s.pitch * std::pow (rel / plan.len, 2.0) / 24.0);
-        if (i == 0) { filt.startNewSubPath (fx, fy); pit.startNewSubPath (fx, py); } else { filt.lineTo (fx, fy); pit.lineTo (fx, py); }
-    }
-    if (plan.s.filter > 0.0f) { g.setColour (Pal::accent.withAlpha (0.35f)); g.strokePath (filt, juce::PathStrokeType (1.4f)); }
-    if (plan.s.pitch > 0.0f)
-    {
-        juce::Path dashed; const float dl[] = { 4.0f, 3.0f };
-        juce::PathStrokeType (1.2f).createDashedStroke (dashed, pit, dl, 2);
-        g.setColour (Pal::silk.withAlpha (0.45f)); g.fillPath (dashed);
-    }
-
-    // hits
-    const float kickY = bottom + 9.0f;
-    for (const auto& e : plan.events)
-    {
-        if (e.ppq < from || e.ppq > to) continue;
-        const float x = X (e.ppq);
-        const float db = juce::jlimit (-30.0f, 0.0f, juce::Decibels::gainToDecibels (e.gain, -30.0f));
-        const float h = hitsH * (0.12f + 0.88f * (1.0f + db / 30.0f));
-        // the roll itself is drawn the same whatever plays it (snare, clap or percussion); a KICK ROLL shows on the kick row
-        const int drawAs = (e.flags & evRoll) != 0 && (e.flags & evLayer) == 0 ? (int) snare : e.slot;
-        switch (drawAs)
+        const float hitsH = laneBot - laneTop;
+        juce::Path filt, pit;
+        for (int i = 0; i <= 120; ++i)
         {
-            case kick: if (x > in.getX() + 34.0f) { g.setColour (Pal::silkMid); g.fillEllipse (x - 2.5f, kickY - 2.5f, 5.0f, 5.0f); } break;
-            case crash:
-                if (e.flags & evLayer) { g.setColour (Pal::silk.withAlpha (0.55f)); g.drawLine (x, top + 2.0f, x, top + 2.0f + hitsH * 0.3f * e.gain + 6.0f, 1.6f); }   // 1/4 crashes
-                else { g.setColour (Pal::silk); g.drawLine (x, top - 4.0f, x, bottom, 2.0f); }
-                break;
-            case clap: break;
-            case fill: g.setColour (Pal::warn); g.drawLine (x, bottom, x, bottom - h * 0.9f, 2.0f); break;
-            default:
-                if (e.flags & evReverse)
-                {
-                    juce::Path ramp; ramp.startNewSubPath (x, bottom); ramp.lineTo (X (plan.len), top + 4.0f); ramp.lineTo (X (plan.len), bottom); ramp.closeSubPath();
-                    g.setColour (Pal::warn.withAlpha (0.45f)); g.fillPath (ramp);
-                }
-                else if (e.flags & evGrace) { g.setColour (Pal::accent.withAlpha (0.5f)); g.drawLine (x, bottom, x, bottom - h * 0.4f, 1.0f); }
-                else { g.setColour (Pal::accent.withAlpha (plan.s.fill == fillFlam && e.ppq >= plan.fillStart ? 1.0f : 0.9f)); g.drawLine (x, bottom, x, bottom - h, 1.3f); }
-                break;
+            const double t = plan.len * i / 120.0 - (i == 120 ? 1.0e-6 : 0.0);
+            const float fx = xAt (t);
+            const float fy = plan.s.filterMode == filterLowPass
+                               ? laneBot - hitsH * (float) (std::log (plan.lowPassHz (t) / 150.0f) / std::log (20000.0f / 150.0f))
+                               : laneBot - hitsH * (float) (std::log (plan.filterHz (t) / 20.0f) / std::log (60.0f));
+            const float py = laneBot - hitsH * (float) (plan.s.pitch * std::pow (t / plan.len, 2.0) / 24.0);
+            if (i == 0) { filt.startNewSubPath (fx, fy); pit.startNewSubPath (fx, py); } else { filt.lineTo (fx, fy); pit.lineTo (fx, py); }
+        }
+        if (plan.s.filter > 0.0f) { g.setColour (Pal::accent.withAlpha (0.22f)); g.strokePath (filt, juce::PathStrokeType (1.2f)); }
+        if (plan.s.pitch > 0.0f)
+        {
+            juce::Path dashed; const float dl[] = { 4.0f, 3.0f };
+            juce::PathStrokeType (1.1f).createDashedStroke (dashed, pit, dl, 2);
+            g.setColour (Pal::silk.withAlpha (0.3f)); g.fillPath (dashed);
         }
     }
-    g.setColour (juce::Colours::white.withAlpha (0.14f));
-    g.drawHorizontalLine ((int) bottom, in.getX(), in.getRight());
 
-    // drop marker
+    // ── the selected stretch
+    if (selFrom < selTo)
+        for (int s = 0; s < numSlots; ++s)
+            if (selLanes & (1u << s))
+            {
+                const auto lr = laneR[(size_t) s];
+                const auto sr = juce::Rectangle<float>::leftTopRightBottom (xAt (selFrom), lr.getY() + 1.0f, juce::jmin (gx1, xAt (selTo)), lr.getBottom() - 1.0f);
+                g.setColour (Pal::accent.withAlpha (0.09f)); g.fillRect (sr);
+                g.setColour (Pal::accent.withAlpha (0.45f)); g.drawRect (sr, 1.0f);
+            }
+
+    // ── the drop
     {
-        const float x = X (plan.len);
+        const float x = xAt (plan.len);
         g.setColour (Pal::accent);
-        g.drawLine (x, top - 6.0f, x, bottom + 14.0f, 1.0f);
-        g.setFont (Fonts::silkBold (14.0f, 0.12f));
-        juce::String dropText = atBarMode ? "DROP  BAR " + juce::String (dropBar) : "DROP";
-        glowText (g, dropText, { x + 6.0f, in.getY() - 2.0f, 200.0f, 18.0f }, juce::Justification::centredLeft, Pal::accent);
-        if (plan.s.crash) { g.setFont (Fonts::led (10.5f, 0.06f)); g.setColour (Pal::silk); g.drawText ("CRASH", juce::Rectangle<float> (x + 6.0f, top + 2.0f, 60.0f, 12.0f), juce::Justification::centredLeft); }
-        g.setFont (Fonts::led (10.5f, 0.06f)); g.setColour (Pal::silkLo);
-        g.drawText ("END", juce::Rectangle<float> (x + 6.0f, bottom - 14.0f, 60.0f, 12.0f), juce::Justification::centredLeft);
+        g.fillRect (x - 0.5f, rulerR.getY() - 2.0f, 1.5f, laneBot - rulerR.getY() + 2.0f);
+        g.setFont (Fonts::silkBold (12.0f, 0.12f));
+        glowText (g, atBarMode ? "DROP " + juce::String (dropBar) : juce::String ("DROP"), { x + 5.0f, rulerR.getY() - 2.0f, 80.0f, 14.0f }, juce::Justification::centredLeft, Pal::accent);
     }
 
-    // header line
-    g.setFont (Fonts::led (12.0f, 0.06f));
-    g.setColour (Pal::silkMid);
-    const char* rateNames[] = { "1/2", "1/4", "1/8", "1/16", "1/32", "1/64" };
-    auto rn = [&] (int div, bool trip) { for (int i = 0, d = 2; i < 6; ++i, d *= 2) if (d == div) return juce::String (rateNames[i]) + (trip && div >= 8 ? "T" : ""); return juce::String ("?"); };
-    const int endDiv = juce::jmax (plan.s.startDiv, plan.s.endDiv);
-    juce::String head = "ROLL " + juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " BAR  " : " BARS  ")
-                      + rn (plan.s.startDiv, plan.s.triplet == tripletAll) + " > " + rn (endDiv, plan.s.triplet != tripletOff)
-                      + (plan.s.curveType == smooth ? "  SMOOTH  " : "  STEPS  ")
-                      + juce::String (plan.rollHits) + " HITS"
-                      + (plan.s.voice == clap ? "  ON CLAP" : plan.s.voice == fill ? "  ON PERC" : "")
-                      + (plan.s.kick == kickRollEnd || plan.s.kick == kickRollHit ? "  KICK ROLL " + juce::String (plan.s.kickRollBars) + (plan.s.kickRollBars == 1 ? " BAR" : " BARS")
-                         : plan.s.kick == kickBuild ? juce::String ("  KICK BUILD") : plan.s.kickRoll ? juce::String ("  + KICK ROLL") : juce::String())
-                      + (plan.s.crash && plan.s.crashBuild > 0 ? "  1/4 CRASH" : "");
-    if (! atBarMode) head = "MIDI NOTE STARTS THE ROLL  " + head.fromFirstOccurrenceOf ("ROLL ", false, false);
-    g.drawText (head, juce::Rectangle<float> (in.getX(), in.getY() - 2.0f, in.getWidth() * 0.55f, 16.0f), juce::Justification::centredLeft);
-    g.setFont (Fonts::led (10.5f, 0.06f));
-    g.setColour (Pal::silkLo);
-    g.drawText ("KICK", juce::Rectangle<float> (in.getX() - 2.0f, kickY - 6.0f, 40.0f, 12.0f), juce::Justification::centredLeft);
-    juce::String legend;
-    if (plan.s.filter > 0.0f) legend << (plan.s.filterMode == filterLowPass ? "LOW-PASS OPENS  " : "HIGH-PASS UP  ");
-    if (plan.s.pitch > 0.0f) legend << "- - PITCH +" << juce::String (plan.s.pitch, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") << " ST";
-    g.drawText (legend, juce::Rectangle<float> (in.getX(), in.getY() + 14.0f, 300.0f, 12.0f), juce::Justification::centredLeft);
-
-    // playhead
-    auto& eng = proc.getEngine();
-    if (eng.uiActive.load())
+    // ── hits: height = level; brightness too. They light up as the playhead passes (smooth decay).
     {
-        const double rel = eng.uiRel.load();
-        if (rel >= from && rel <= to)
+        const float pxPerQ = xAt (1.0) - xAt (0.0);
+        for (const auto& e : plan.events)
         {
-            const float x = X (rel);
-            g.setColour (juce::Colours::white.withAlpha (0.85f));
-            g.drawLine (x, top - 6.0f, x, bottom + 14.0f, 1.5f);
+            if (e.ppq < from - 1.0e-6 || e.ppq > to) continue;
+            const auto lr = laneR[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
+            const float x = xAt (e.ppq);
+            const float lv = levelOf (e.gain);
+            const float maxH = lr.getHeight() - 4.0f;
+            const float h = juce::jmax (2.0f, maxH * (0.12f + 0.88f * lv));
+            const bool plays = plan.plays (e.ppq);
+            const bool sel = isSelected (e.slot, e.ppq);
+            float glow = 0.0f;
+            if (live && rel >= e.ppq && rel < e.ppq + 0.6) { const float u = (float) ((rel - e.ppq) / 0.6); glow = (1.0f - u) * (1.0f - u); }
+            auto c = slotColour (e.slot, rollSlot);
+            float alpha = (0.45f + 0.55f * lv) * (plays ? 1.0f : 0.28f);
+            if (e.flags & evGrace) alpha *= 0.6f;
+            const float bottom = lr.getBottom() - 2.0f;
+            if (e.flags & evReverse)
+            {
+                juce::Path ramp; ramp.startNewSubPath (x, bottom); ramp.lineTo (xAt (plan.len), lr.getY() + 3.0f); ramp.lineTo (xAt (plan.len), bottom); ramp.closeSubPath();
+                g.setColour (c.withAlpha (0.35f * alpha)); g.fillPath (ramp);
+            }
+            const float w = juce::jlimit (1.2f, 4.0f, pxPerQ * 0.0625f * 0.8f) + glow * 1.5f;
+            const bool dense = selected.size() > 6;   // many selected: tint them (outlines would merge into a block)
+            g.setColour (c.interpolatedWith (juce::Colours::white, juce::jmax (glow * 0.7f, sel && dense ? 0.75f : 0.0f)).withAlpha (juce::jmin (1.0f, alpha + glow * 0.5f + (sel ? 0.3f : 0.0f))));
+            g.fillRect (juce::Rectangle<float> (x - w * 0.5f, bottom - h, w, h));
+            if (sel && ! dense)
+            {
+                g.setColour (juce::Colours::white);
+                g.drawRect (juce::Rectangle<float> (x - w * 0.5f - 1.5f, bottom - h - 1.5f, w + 3.0f, h + 3.0f), 1.0f);
+            }
+            else if (hover.zone == hit && hover.slot == e.slot && std::abs (hover.ppq - e.ppq) < keyTol)
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.5f));
+                g.drawRect (juce::Rectangle<float> (x - w * 0.5f - 1.5f, bottom - h - 1.5f, w + 3.0f, h + 3.0f), 1.0f);
+            }
         }
+    }
+    // where a click would add a hit
+    if (hover.zone == lane && drag == dragNone && ! isLocked)
+    {
+        const auto lr = laneR[(size_t) hover.slot];
+        const float x = xAt (snap (hover.ppq, gridQ()));
+        g.setColour (Pal::accent.withAlpha (0.35f));
+        g.fillRect (juce::Rectangle<float> (x - 1.0f, lr.getY() + 2.0f, 2.0f, lr.getHeight() - 4.0f));
+    }
+    // level readout while dragging a level
+    if (drag == dragLevel && ! selected.empty())
+        for (auto& e : plan.events)
+            if (e.slot == selected.front().slot && std::abs (e.ppq - selected.front().ppq) < keyTol)
+            {
+                const auto lr = laneR[(size_t) e.slot];
+                g.setFont (Fonts::led (11.0f, 0.04f));
+                glowText (g, juce::String (juce::Decibels::gainToDecibels (e.gain, -60.0f), 1) + " DB",
+                          { xAt (e.ppq) + 6.0f, lr.getY() - 2.0f, 70.0f, 13.0f }, juce::Justification::centredLeft, Pal::accent);
+            }
+
+    // ── START / END markers: outside them is dimmed (it doesn't play)
+    {
+        const float xs = xAt (plan.markFrom), xe = xAt (plan.markTo);
+        g.setColour (Pal::screen.withAlpha (0.62f));
+        if (xs > gx0 + 0.5f) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (gx0, rulerR.getY(), xs, laneBot));
+        if (plan.markTo < plan.len - 1.0e-9) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (xe, rulerR.getY(), gx1, laneBot));
+        auto marker = [&] (float x, bool start, bool hot)
+        {
+            const auto c = (hot ? Pal::silk : Pal::accent).withAlpha (isLocked ? 0.5f : 1.0f);
+            g.setColour (c.withAlpha (0.55f));
+            g.fillRect (x - 0.5f, rulerR.getBottom(), 1.0f, laneBot - rulerR.getBottom());
+            juce::Path p;
+            const float y0 = rulerR.getY() - 1.0f, y1 = rulerR.getBottom();
+            if (start) { p.startNewSubPath (x, y0); p.lineTo (x + 7.0f, y0); p.lineTo (x + 7.0f, y1 - 5.0f); p.lineTo (x, y1); }
+            else       { p.startNewSubPath (x, y0); p.lineTo (x - 7.0f, y0); p.lineTo (x - 7.0f, y1 - 5.0f); p.lineTo (x, y1); }
+            p.closeSubPath();
+            g.setColour (c); g.fillPath (p);
+        };
+        marker (xs, true, hover.zone == markerStart || (drag == dragMarker && press.zone == markerStart));
+        marker (xe, false, hover.zone == markerEnd || (drag == dragMarker && press.zone == markerEnd));
+    }
+
+    // ── a box being dragged
+    if (drag == dragBox)
+    {
+        const auto box = juce::Rectangle<float> (boxA, boxB);
+        g.setColour (Pal::accent.withAlpha (0.08f)); g.fillRect (box);
+        g.setColour (Pal::accent.withAlpha (0.6f)); g.drawRect (box, 1.0f);
+    }
+
+    // ── the playhead
+    if (live && rel >= from && rel <= to)
+    {
+        const float x = xAt (rel);
+        g.setColour (juce::Colours::white.withAlpha (0.85f));
+        g.fillRect (x - 0.75f, rulerR.getY(), 1.5f, laneBot - rulerR.getY());
     }
 }
 
@@ -692,7 +1288,6 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     for (auto& k : lengthKeys) addAndMakeVisible (k);
     addAndMakeVisible (audioKey); addAndMakeVisible (midiOutKey);
     addAndMakeVisible (timeline);
-    timeline.setInterceptsMouseClicks (false, false);
     for (int s = 0; s < numSlots; ++s) addAndMakeVisible (strips.add (new SlotStrip (*this, s)));
 
     auto styleStep = [this] (int d)
@@ -856,7 +1451,10 @@ void AutoRollAudioProcessorEditor::configureKnob (LockSlider& s, const char* id,
 
 void AutoRollAudioProcessorEditor::pickStyle (int st)
 {
+    const bool hadEdits = proc.isEdited() && proc.canEdit();
     proc.applyStyle (st);
+    timeline.clearSelection();
+    if (hadEdits) timeline.flash ("NEW STYLE: EDITS CLEARED. UNDO BRINGS THEM BACK", true);
     refreshAll();
 }
 
@@ -1224,6 +1822,7 @@ void AutoRollAudioProcessorEditor::mouseWheelMove (const juce::MouseEvent& e, co
 bool AutoRollAudioProcessorEditor::keyPressed (const juce::KeyPress& k)
 {
     const int s = proc.selectedSlot.load();
+    if (k.getModifiers().isCommandDown() && (k.getKeyCode() == 'Z' || k.getKeyCode() == 'z')) return timeline.keyPressed (k);   // 1.3: UNDO / REDO edits
     if (k == juce::KeyPress::rightKey || k == juce::KeyPress::leftKey)
     {
         if (! proc.step (s, k == juce::KeyPress::rightKey ? 1 : -1)) openPro ("MORE SOUNDS + DRUM FINDER ARE IN THE UPGRADE");
