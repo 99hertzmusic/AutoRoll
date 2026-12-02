@@ -1,14 +1,15 @@
 #pragma once
 #include <juce_core/juce_core.h>
-// AutoRoll 1.1: THE free / upgrade split.
+// AutoRoll 1.2: THE free / upgrade split.
 // Everything about what is free and what needs the upgrade lives in this file. To move a feature, flip its flag:
 // the processor (audio), the editor (padlocks), the drag-out and the tests all read it.
 //
 // Free = a basic roll: the TECH HOUSE style, the built-in snare, LENGTH, rates (START / END / STEPS or SMOOTH,
-// CURVE), the velocity ramp, DROP AT BAR or MIDI NOTE, OUTPUT.
+// CURVE), the velocity ramp and its FEEL (ramp / accents / wave, 1.2), DROP AT BAR or MIDI NOTE, OUTPUT.
 // Upgrade (licence key or 7-day trial) = the other 13 styles, SWING + TRIPLETS, the rises (PITCH, FILTER, SPACE,
 // WIDTH), the extras (CLAP layer, CRASH, KICK incl. KICK ROLL, END FILL, RISER, the roll on CLAP / PERC), every other
-// sound (built-in and your own), DRUM FINDER (NEXT / PREV / SIMILAR from your folders) and AUDIO / MIDI drag-out.
+// sound (built-in and your own), DRUM FINDER (the full browser, NEXT / PREV / SIMILAR) and AUDIO / MIDI drag-out.
+// 1.2: FILTER's low-pass mode is part of the rises; the KICK ROLL / BUILD, its length and the 1/4 CRASHES are extras.
 // 1.1 (2 Dec 2026): free stays TECH HOUSE only. 9 new styles are all upgrade (more reasons to upgrade; the free
 // tech house roll is already the most-used genre for our audience).
 // Locked settings stay in the session untouched; they just don't play until the upgrade (processor: effective()).
@@ -20,10 +21,10 @@ inline constexpr const char* licenceId = "autoroll";   // NOT yet in the server'
 namespace gate
 {
     inline constexpr bool upgradeStyles     = true;   // every style but TECH HOUSE (style 0)
-    inline constexpr bool upgradeRise       = true;   // PITCH, FILTER, SPACE, WIDTH
-    inline constexpr bool upgradeExtras     = true;   // CLAP layer, CRASH, KICK (+ KICK ROLL), END FILL, RISER, roll VOICE
+    inline constexpr bool upgradeRise       = true;   // PITCH, FILTER (high-pass or low-pass), SPACE, WIDTH
+    inline constexpr bool upgradeExtras     = true;   // CLAP layer, CRASH (+ 1/4 crashes), KICK (roll / build), END FILL, RISER, roll VOICE
     inline constexpr bool upgradeSounds     = true;   // any sound but the first built-in snare (other built-ins + your files)
-    inline constexpr bool upgradeDrumFinder = true;   // DRUM FINDER: NEXT / PREV / SIMILAR through your indexed folders
+    inline constexpr bool upgradeDrumFinder = true;   // DRUM FINDER: the browser + NEXT / PREV / SIMILAR through your folders
     inline constexpr bool upgradeDrag       = true;   // AUDIO + MIDI drag-out of the rendered roll
     inline constexpr bool upgradeSwing      = true;   // SWING (UK garage shuffle) + TRIPLETS
 
@@ -40,8 +41,8 @@ namespace gate
 inline const char* const upgradeLines[] = {
     "14 styles: house, garage, speed garage, bassline, hard dance, techno, jungle, afro, big room...",
     "Pitch rise, filter sweep, growing space and stereo width",
-    "Kick out then back (or a kick roll), crash, end fills (gap, flam, toms, reverse)",
-    "DRUM FINDER: NEXT / PREV / SIMILAR through your own snares while it plays",
+    "Kick roll near the drop, crashes on every beat, end fills (gap, flam, toms, reverse)",
+    "DRUM FINDER: browse your own sample folders for every sound, plus SIMILAR",
     "Drag the roll into your DAW as audio or MIDI. Swing, triplets, clap layer + riser",
 };
 inline constexpr int numUpgradeLines = 5;
@@ -56,5 +57,8 @@ namespace gate
 {
     inline bool drumFinder (bool unlocked)  { return ar::gate::drumFinder (unlocked); }
     inline int  folderLimit (bool unlocked) { return drumFinder (unlocked) ? 1 << 20 : 0; }
+    inline bool similar (bool unlocked)     { return drumFinder (unlocked); }
+    inline bool shuffleKit (bool)           { return false; }   // AutoDrums only (its button is hidden in AutoRoll)
+    inline bool diskScan (bool unlocked)    { return drumFinder (unlocked); }
 }
 }

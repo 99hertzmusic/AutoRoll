@@ -27,7 +27,10 @@ const std::vector<std::vector<Builtin>>& builtinTable()
 
 const char* const upgradeParamIds[] = { "style", "swing", "pitch", "filter", "space", "width", "riser", "clap", "crash", "kick",
                                         "fill", "fillLength", "clapLevel", "crashLevel", "kickLevel", "fillLevel",
-                                        "triplet", "voice", "kickRoll" };
+                                        "triplet", "voice", "kickRoll", "filterMode", "crashBuild", "kickRollBars" };
+
+// KICK ROLL length choice <-> bars
+int kickRollChoice (int bars) { return bars <= 1 ? 0 : bars >= 4 ? 2 : 1; }
 
 // The VOICE parameter's choices (index) <-> the slot that plays the roll
 int voiceSlot (int choice) { return choice == 1 ? clap : choice == 2 ? fill : snare; }
@@ -65,7 +68,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     flt ("riser", "Riser", 0.0f, 100.0f, d.riser * 100.0f, "%", 1.0f);
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "clap", 1 }, "Clap layer", d.clap));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "crash", 1 }, "Crash", d.crash));
-    choice ("kick", "Kick", { "Off", "Drop hit", "After drop", "Out + back", "In till fill" }, d.kick);
+    choice ("kick", "Kick", { "Off", "Drop hit", "Build", "Roll", "Roll + hit" }, d.kick);   // 1.2: no 4/4 kick (RollPlan.h)
     choice ("fill", "End fill", { "None", "Flam", "Tom run", "Reverse", "Gap" }, d.fill);
     choice ("fillLength", "Fill length", { "1/2 beat", "1 beat", "2 beats", "1 bar" }, d.fillLen);
     flt ("snareLevel", "Snare level", -24.0f, 6.0f, 0.0f, "dB", 0.1f);
@@ -78,6 +81,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     choice ("triplet", "Triplets", { "Off", "End", "All" }, d.triplet);
     choice ("voice", "Roll voice", { "Snare", "Clap", "Percussion" }, voiceChoice (d.voice));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "kickRoll", 1 }, "Kick roll", d.kickRoll));
+    // 1.2 (appended; a 1.1 session gets the 1.1-equivalent values on load: setStateInformation)
+    choice ("velShape", "Feel", { "Ramp", "Accents", "Wave" }, d.velShape);
+    choice ("filterMode", "Filter type", { "High-pass up", "Low-pass opens" }, d.filterMode);
+    choice ("crashBuild", "Crash on every beat", { "Off", "Last bar", "Last 2 bars" }, d.crashBuild);
+    choice ("kickRollBars", "Kick roll length", { "1 bar", "2 bars", "4 bars" }, kickRollChoice (d.kickRollBars));
     return l;
 }
 
@@ -163,6 +171,10 @@ void AutoRollAudioProcessor::applyStyle (int i)
     setParam ("triplet", (float) s.triplet);
     setParam ("voice", (float) voiceChoice (s.voice));
     setParam ("kickRoll", s.kickRoll ? 1.0f : 0.0f);
+    setParam ("velShape", (float) s.velShape);
+    setParam ("filterMode", (float) s.filterMode);
+    setParam ("crashBuild", (float) s.crashBuild);
+    setParam ("kickRollBars", (float) kickRollChoice (s.kickRollBars));
     // the style's built-in sounds, but only over a built-in: a sound of your own stays put
     const int snd[] = { s.snareSnd, s.clapSnd, -1, -1, s.fillSnd };
     for (int slot = 0; slot < numSlots; ++slot)
@@ -181,14 +193,17 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     p.curveType = ci ("curveType");
     p.startDiv = startChoices[juce::jlimit (0, 3, ci ("startRate"))];
     p.endDiv = endChoices[juce::jlimit (0, 3, ci ("endRate"))];
-    p.curve = param ("curve") / 100.0f;
-    p.velStartDb = param ("velocity");
-    p.swing = param ("swing") / 100.0f;
-    p.pitch = param ("pitch");
-    p.filter = param ("filter") / 100.0f;
-    p.space = param ("space") / 100.0f;
-    p.width = param ("width") / 100.0f;
-    p.riser = param ("riser") / 100.0f;
+    // snapped to each dial's own steps, so a session that went through the host (or a file) renders bit-identically
+    auto pct = [this] (const char* id) { return (float) std::round (param (id)) / 100.0f; };
+    auto half = [this] (const char* id) { return (float) std::round (param (id) * 2.0f) * 0.5f; };
+    p.curve = pct ("curve");
+    p.velStartDb = half ("velocity");
+    p.swing = pct ("swing");
+    p.pitch = half ("pitch");
+    p.filter = pct ("filter");
+    p.space = pct ("space");
+    p.width = pct ("width");
+    p.riser = pct ("riser");
     p.clap = param ("clap") > 0.5f;
     p.crash = param ("crash") > 0.5f;
     p.kick = ci ("kick");
@@ -197,6 +212,10 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     p.triplet = juce::jlimit (0, 2, ci ("triplet"));
     p.voice = voiceSlot (ci ("voice"));
     p.kickRoll = param ("kickRoll") > 0.5f;
+    p.velShape = juce::jlimit (0, 2, ci ("velShape"));
+    p.filterMode = juce::jlimit (0, 1, ci ("filterMode"));
+    p.crashBuild = crashBuildChoices[juce::jlimit (0, 2, ci ("crashBuild"))];
+    p.kickRollBars = kickRollChoices[juce::jlimit (0, 2, ci ("kickRollBars"))];
     p.bpm = lastBpm.load();
     p.beatsPerBar = lastBpb.load();
     const char* lv[] = { "snareLevel", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
@@ -210,11 +229,11 @@ EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
     auto e = rawSettings();
     auto& p = e.plan;
     if (! ar::gate::swing (u)) { p.swing = 0.5f; p.triplet = tripletOff; }
-    if (! ar::gate::rise (u)) { p.pitch = 0.0f; p.filter = 0.0f; p.space = 0.0f; p.width = 0.0f; }
+    if (! ar::gate::rise (u)) { p.pitch = 0.0f; p.filter = 0.0f; p.space = 0.0f; p.width = 0.0f; p.filterMode = filterHighPass; }
     if (! ar::gate::extras (u))
     {
         p.clap = false; p.crash = false; p.kick = kickOff; p.fill = fillNone; p.riser = 0.0f;
-        p.voice = snare; p.kickRoll = false;
+        p.voice = snare; p.kickRoll = false; p.crashBuild = 0;
     }
     return e;
 }
@@ -426,6 +445,45 @@ bool AutoRollAudioProcessor::similar (int slot)
     return true;
 }
 
+// ── DRUM FINDER host (the browser panel loads / auditions through these) ─────
+juce::String AutoRollAudioProcessor::finderPath (int slot) const
+{
+    return slot >= 0 && slot < numSlots ? sources[(size_t) slot].path : juce::String();
+}
+
+juce::String AutoRollAudioProcessor::finderName (int slot) const
+{
+    const auto c = slot >= 0 && slot < numSlots ? chosen[(size_t) slot] : nullptr;
+    return c != nullptr ? c->name : juce::String();
+}
+
+df::Features AutoRollAudioProcessor::finderFeatures (int slot) const
+{
+    const auto c = slot >= 0 && slot < numSlots ? chosen[(size_t) slot] : nullptr;
+    return c != nullptr ? c->feat : df::Features();
+}
+
+bool AutoRollAudioProcessor::finderLoad (int slot, const juce::File& f)
+{
+    if (! ar::gate::sounds (unlocked.load()) || slot < 0 || slot >= numSlots) return false;
+    browse[(size_t) slot].similar = false;   // a pick from the browser ends a SIMILAR run on the slot's keys
+    return loadFile (slot, f);
+}
+
+void AutoRollAudioProcessor::finderPreview (const juce::File& f)
+{
+    std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (f));
+    if (r == nullptr || r->lengthInSamples <= 0 || r->sampleRate <= 0) return;
+    const int n = (int) juce::jmin<juce::int64> (r->lengthInSamples, (juce::int64) (r->sampleRate * 4.0));
+    juce::AudioBuffer<float> b ((int) juce::jlimit (1u, 2u, r->numChannels), n);
+    r->read (&b, 0, n, 0, true, b.getNumChannels() > 1);
+    auto smp = makeSample (b, r->sampleRate, f.getFileNameWithoutExtension(), f.getFullPathName(), -1, false);
+    previewKeep.push_back (smp);
+    if (previewKeep.size() > 8) previewKeep.erase (previewKeep.begin());
+    const juce::SpinLock::ScopedLockType l (sampleLock);
+    pendingPreview = smp;
+}
+
 // ── Audio ────────────────────────────────────────────────────────────────────
 bool AutoRollAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -452,6 +510,7 @@ void AutoRollAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
             for (int s = 0; s < numSlots; ++s) engine.setSample (s, pending[(size_t) s]);
             pendingDirty = false;
         }
+        if (l.isLocked() && pendingPreview != nullptr) { engine.previewSample (pendingPreview); pendingPreview = nullptr; }
     }
 
     Transport t;
@@ -469,6 +528,7 @@ void AutoRollAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         }
     lastBpm = t.bpm;
     lastBpb = t.beatsPerBar;
+    playing = t.playing || audition.load();
 
     noteOffsets.clear();
     for (const auto m : midi)
@@ -629,6 +689,19 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
     auto xml = getXmlFromBinary (data, size);
     if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return;
     auto state = juce::ValueTree::fromXml (*xml);
+    // 1.2: a session saved before 1.2 has no FEEL / FILTER TYPE / 1/4 CRASH / KICK ROLL length: give it 1.1's sound
+    // (ramp, high-pass, no 1/4 crashes). Its KICK was AFTER DROP / OUT + BACK / IN TILL FILL, all 4/4 patterns, which
+    // AutoRoll no longer plays (Sam, 2 Dec 2026): those become OFF.
+    auto paramNode = [&state] (const char* id) { return state.getChildWithProperty ("id", id); };
+    if (! paramNode ("velShape").isValid())
+    {
+        auto add = [&state] (const char* id, float v) { juce::ValueTree t ("PARAM"); t.setProperty ("id", id, nullptr); t.setProperty ("value", v, nullptr); state.appendChild (t, nullptr); };
+        add ("velShape", (float) velRamp);
+        add ("filterMode", (float) filterHighPass);
+        add ("crashBuild", 0.0f);
+        add ("kickRollBars", 1.0f);
+        if (auto k = paramNode ("kick"); k.isValid() && (int) k.getProperty ("value") >= kickBuild) k.setProperty ("value", (float) kickOff, nullptr);
+    }
     auto sounds = state.getChildWithName ("Sounds");
     state.removeChild (sounds, nullptr);
     apvts.replaceState (state);

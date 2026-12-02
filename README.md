@@ -1,13 +1,14 @@
 # AutoRoll
 
-AutoRoll is a host-synced instrument that plays snare rolls and build-ups. Set where the drop is, either a bar ("drop at bar 33") or a MIDI note that starts the roll. Pick a style and it plays the roll: snares that speed up, rise in velocity, pitch, filter, space and width, then the end fill (gap, flam, tom run or reverse snare), and the kick and crash on the drop.
+AutoRoll is a host-synced instrument that plays snare rolls and build-ups. Set where the drop is, either a bar ("drop at bar 33") or a MIDI note that starts the roll. Pick a style and it plays the roll: snares that speed up, rise in velocity, pitch, filter, space and width, then the end fill (gap, flam, tom run or reverse snare), a kick roll and crashes on every beat near the end, and a crash on the drop. It never plays a 4/4 kick: the roll ends where your track drops.
 
 AutoRoll is an audio plugin (AU instrument + VST3 on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8.
 
 Copyright (c) 2026 99 Hertz Limited
 
-## Status (1.1.0)
+## Status (1.2.0)
 
+- 1.2 (2 Dec 2026): every style re-made from measurements of real builds (Splice + producer project files, see the review notes). No 4/4 kick in any mode (KICK is now OFF / DROP HIT / BUILD / ROLL / ROLL + HIT). New: KICK ROLL lane (1/8, then 1/16 for the last 2 beats), 1/4 CRASHES before the drop, FEEL (ramp / accents / wave), FILTER LOW-PASS OPENS, and DRUM FINDER's full browser from AutoDrums for every slot. 1.1 sessions load with 1.1's settings, minus the 4/4 kick. Golden renders now pin 1.2.
 - 1.1 (2 Dec 2026): 14 styles (9 new: speed garage, bassline, hard dance, techno, jungle / DnB, breaks, afro house, deep / minimal, big room), measured from build/roll loops. New: TRIPLETS (off / end / all), the roll on SNARE / CLAP / PERC, KICK ROLL, kick IN TILL FILL, a style browser (click the STYLE screen), tooltips. The original 5 styles render bit-identically to 1.0 (golden-hash test); styles are append-only.
 
 - Licence id `autoroll`. **It is NOT yet in the server's `LICENCE_PRODUCTS` allowlist.** Add it (and a product row, the plugin_licence_map entry and the sales page `/autoroll`) before launch, or trials and activations will fail.
@@ -31,7 +32,7 @@ Third-party parts:
 - `Source/RollPlan.h`: the roll maths: rate curves (STEPS / SMOOTH), velocity, pitch, filter, space, width, fills, gap, the drop. Pure, unit-tested.
 - `Source/Styles.h`: the 14 styles (what each one sets, its sounds, browser group and note). Append only.
 - `Source/RollEngine.h/.cpp`: plays the plan against the host timeline, sample-accurately; cycle loops, jumps, voices, high-pass sweep, reverb, riser, gap.
-- `Source/Finder/`: DRUM FINDER, a **byte-identical copy of AutoDrums 2.0's module** (keep it that way so it can become a shared module). It uses the same index and folders as AutoDrums: `~/Library/Application Support/99Hertz/AutoDrums/` (`index.bin`, `settings.xml`), so a scan in either plugin works in both. AutoRoll's `Features.h` maps `ad::gate` onto its own gate.
+- `Source/Finder/`: DRUM FINDER. `DrumAnalysis`, `DrumLibrary` and `Centroids` are **byte-identical copies of AutoDrums' module** (keep it that way). `FinderPanel` is AutoDrums' browser with its processor calls routed through `FinderHost.h` (a lane = an AutoRoll slot); keep it in step with AutoDrums' `Source/FinderPanel.cpp`. It uses the same index and folders as AutoDrums: `~/Library/Application Support/99Hertz/AutoDrums/` (`index.bin`, `settings.xml`), so a scan in either plugin works in both. AutoRoll's `Features.h` maps `ad::gate` onto its own gate.
 - `Source/Licence/`: the shared 99Hertz licence code (byte-identical to the other plugins).
 - `Test/Main.cpp`: offline tests and the demo / screenshot renders.
 
@@ -51,7 +52,7 @@ codesign --force --deep --options runtime --timestamp -s FA8125446E6A62E807E910B
 codesign --verify --strict <bundle>
 ```
 
-Installer: `~/tools/99hertz-toolkit/release-mac.sh AutoRoll com.99hertz.autoroll 1.1.0 build-release/AutoRoll_artefacts/Release dist/AutoRoll-1.1.0-macos.pkg`
+Installer: `~/tools/99hertz-toolkit/release-mac.sh AutoRoll com.99hertz.autoroll 1.2.0 build-release/AutoRoll_artefacts/Release dist/AutoRoll-1.2.0-macos.pkg`
 
 Tests:
 
@@ -68,4 +69,3 @@ The tests use a scratch DRUM FINDER index (`AUTODRUMS_DATA_DIR`), never the real
 
 - The drop bar assumes one time signature from bar 1 (tempo changes are fine: the roll is timed in beats).
 - MIDI NOTE: the note's start is the roll start; LENGTH sets where the drop is. Note length and pitch are ignored.
-- The kick lead-in (OUT + BACK) isn't in the drag-out; the drag starts at the roll's first hit.

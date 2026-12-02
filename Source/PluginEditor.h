@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include "Finder/FinderPanel.h"
 
 class HardwareLookAndFeel;
 class AutoRollAudioProcessorEditor;
@@ -30,27 +31,27 @@ private:
                      activateButton { "ACTIVATE THIS COMPUTER" }, moveButton { "MOVE TO ANOTHER COMPUTER" };
 };
 
-// DRUM FINDER folders (the same folders + index as AutoDrums).
-class FinderPanel : public juce::Component, private juce::ChangeListener, private juce::Timer
+// DRUM FINDER (1.2): AutoDrums' full browser (Finder/FinderPanel) on a card over the main screen, with the five
+// sound slots across the top: pick a slot, browse your folders by kind, click to hear, double-click (or LIVE) to use.
+class FinderOverlay : public juce::Component, private juce::Timer
 {
 public:
-    explicit FinderPanel (AutoRollAudioProcessor& p);
-    ~FinderPanel() override;
-    void show();
+    explicit FinderOverlay (AutoRollAudioProcessorEditor& e);
+    void show (int slot);
+    void setSlot (int slot);
+    int slot() const { return current; }
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent& e) override;
+    FinderPanel panel;
 private:
-    void changeListenerCallback (juce::ChangeBroadcaster*) override { refresh(); }
-    void timerCallback() override { if (isVisible()) repaint(); }
-    void refresh();
     juce::Rectangle<int> card() const;
-    AutoRollAudioProcessor& proc;
-    juce::TextButton addButton { "ADD FOLDER" }, spliceButton { "ADD SPLICE" }, diskButton { "SCAN MY DISK" },
-                     rescanButton { "RESCAN" }, closeButton { "CLOSE" };
-    juce::OwnedArray<juce::TextButton> removeButtons;
-    juce::StringArray shown;
-    std::unique_ptr<juce::FileChooser> chooser;
+    void timerCallback() override { if (isVisible()) repaint (statusArea); }
+    juce::Rectangle<int> statusArea;
+    AutoRollAudioProcessorEditor& ed;
+    std::array<juce::TextButton, 5> tabs;
+    juce::TextButton closeButton { "CLOSE" };
+    int current = 0;
 };
 
 // The roll on one screen: hits (height = level), the fill, the gap, crash + kick on the drop, pitch / filter curves,
@@ -110,7 +111,7 @@ private:
 };
 
 // One sound slot: on/off (or mode) key, the sound's name, PREV / NEXT / SIMILAR and its level.
-class SlotStrip : public juce::Component, public juce::FileDragAndDropTarget
+class SlotStrip : public juce::Component, public juce::FileDragAndDropTarget, public juce::DragAndDropTarget
 {
 public:
     SlotStrip (AutoRollAudioProcessorEditor& e, int slot);
@@ -119,8 +120,11 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
     void filesDropped (const juce::StringArray& files, int, int) override;
+    // a sound dragged out of DRUM FINDER's list ("adfile:<path>")
+    bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("adfile:"); }
+    void itemDropped (const SourceDetails& d) override { filesDropped ({ d.description.toString().fromFirstOccurrenceOf ("adfile:", false, false) }, 0, 0); }
     void refresh();
-    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" };   // modeKey: snare = VOICE, kick = ROLL, fill = length
+    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" };   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
     LockSlider level;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt;
     const int slot;
@@ -143,6 +147,7 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
     void openPro (const juce::String& reason) { proPanel.show (reason); }
+    void openFinder (int slot);
     void showBrowser (bool show);
     bool browserOpen() const { return browser.isVisible(); }
     void selectSlot (int s);
@@ -162,7 +167,8 @@ private:
     std::unique_ptr<HardwareLookAndFeel> laf;
     juce::TextButton stylePrev { "<" }, styleNext { ">" }, licenceButton, finderButton { "DRUM FINDER" },
                      atBarKey { "DROP AT BAR" }, midiKey { "MIDI NOTE" }, barMinus { "-" }, barPlus { "+" },
-                     stepsKey { "STEPS" }, smoothKey { "SMOOTH" }, auditionKey { "AUDITION" }, tripletKey { "TRIPLETS" };
+                     stepsKey { "STEPS" }, smoothKey { "SMOOTH" }, auditionKey { "AUDITION" }, tripletKey { "TRIPLETS" },
+                     feelKey { "FEEL" }, filterTypeKey { "FILTER" };
     std::array<juce::TextButton, 5> lengthKeys { juce::TextButton ("1"), juce::TextButton ("2"), juce::TextButton ("4"),
                                                  juce::TextButton ("8"), juce::TextButton ("16") };
     DragKey audioKey { "AUDIO" }, midiOutKey { "MIDI" };
@@ -173,7 +179,10 @@ private:
     juce::OwnedArray<SlotStrip> strips;
     StyleBrowser browser { *this };
     ProPanel proPanel;
-    FinderPanel finderPanel;
+    FinderOverlay finderOverlay;
+public:
+    FinderOverlay& finder() { return finderOverlay; }   // tests / snapshots
+private:
     juce::Image background;
     int seenLicence = -1;
     juce::TooltipWindow tooltips { this, 700 };

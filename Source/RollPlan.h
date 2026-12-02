@@ -4,11 +4,13 @@
 // check it directly (Test/Main.cpp, "plan").
 //
 // Timeline (relative quarter notes, 0 = roll start, len = LENGTH bars = the DROP):
-//   [-4 bars, 0)   kick 4/4 (OUT + BACK and IN TILL FILL: the kick is in, then drops out for the roll)
-//   [0, fill)      IN TILL FILL only: the kick keeps going through the roll and drops out for the fill (or last bar)
-//   [0, len)       the roll: snare repeats that speed up, velocity ramp, pitch / filter / space / width rising
+//   [0, len)       the roll: snare repeats that speed up (or hold one speed), a velocity FEEL (ramp, accents or a
+//                  wave, always rising overall), pitch / filter (high-pass up or low-pass opening) / space / width
+//   [len-N, len)   1.2: the KICK ROLL (1/8, then 1/16 for the last 2 beats) and the CRASH on every quarter note
 //   [len-fill,len) the END FILL replaces the roll: FLAM, TOMS, REVERSE snare or a GAP (silence)
-//   len            the drop: CRASH, kick back in (DROP = one hit, AFTER / AROUND = 4 bars of 4/4)
+//   len            the drop: CRASH and (DROP HIT) one kick. Nothing after it: the roll ends where your track drops.
+// 1.2 (Sam, 2 Dec 2026: "you've added a 4/4 kick beat at the end, that's not needed"): AutoRoll never plays a 4/4 kick,
+// before, during or after the roll. The kick only ever plays a build-up figure (ROLL, BUILD) or one DROP HIT.
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -18,7 +20,14 @@ namespace roll
 {
 enum Slot : int { snare = 0, clap, crash, kick, fill, numSlots };
 enum CurveType : int { steps = 0, smooth };
-enum KickMode : int { kickOff = 0, kickDrop, kickAfter, kickAround, kickThrough, numKickModes };
+// KICK (1.2). The values 2-4 were 1.1's AFTER DROP / OUT + BACK / IN TILL FILL (4/4 kick patterns); a session saved
+// before 1.2 has them mapped to OFF on load (PluginProcessor::setStateInformation).
+//   kickBuild:   hard house: single kicks that get closer (every 2 bars, every bar, half notes, then 1/4 + 1/8)
+//   kickRollEnd: tech house: a kick roll near the end, 1/8 from KICK ROLL bars before the drop, 1/16 for the last 2 beats
+//   kickRollHit: the same roll, plus one kick on the drop
+enum KickMode : int { kickOff = 0, kickDrop, kickBuild, kickRollEnd, kickRollHit, numKickModes };
+enum VelShape : int { velRamp = 0, velAccents, velWave, numVelShapes };     // the FEEL of the hit levels
+enum FilterMode : int { filterHighPass = 0, filterLowPass };                // FILTER: a low-cut sweeping up / a low-pass opening
 enum Triplets : int { tripletOff = 0, tripletEnd, tripletAll };   // the last rate step only, or every step from 1/8 up
 enum FillType : int { fillNone = 0, fillFlam, fillToms, fillReverse, fillGap };
 
@@ -26,6 +35,8 @@ inline constexpr int lengthChoices[] = { 1, 2, 4, 8, 16 };          // bars
 inline constexpr int startChoices[]  = { 2, 4, 8, 16 };             // 1/2, 1/4, 1/8, 1/16 notes
 inline constexpr int endChoices[]    = { 8, 16, 32, 64 };           // 1/8 ... 1/64
 inline constexpr double fillBeats[]  = { 0.5, 1.0, 2.0, -1.0 };     // -1 = one bar
+inline constexpr int kickRollChoices[] = { 1, 2, 4 };               // bars of kick roll before the drop
+inline constexpr int crashBuildChoices[] = { 0, 1, 2 };             // bars of quarter-note crashes before the drop
 inline constexpr int maxEvents = 6000;
 
 struct Settings
@@ -49,7 +60,11 @@ struct Settings
     float riser = 0.0f;        // 0..1 noise riser level
     int triplet = tripletOff;  // 1.1: 1/8 -> 1/8T, 1/16 -> 1/16T, 1/32 -> 1/32T (speed garage / jungle shuffle)
     int voice = snare;         // 1.1: the slot that plays the roll itself: snare, clap or fill (toms / percussion)
-    bool kickRoll = false;     // 1.1: the kick doubles the roll (up to 1/16 notes): big room / hard dance
+    bool kickRoll = false;     // 1.1: the kick doubles the whole roll (up to 1/16 notes)
+    int velShape = velRamp;    // 1.2: RAMP (smooth), ACCENTS (on the beat loud, between softer), WAVE (up and down, rising)
+    int filterMode = filterHighPass;   // 1.2: FILTER is a high-pass sweeping up, or a low-pass opening (hard house)
+    int crashBuild = 0;        // 1.2: bars of crashes on every quarter note before the drop (0 = off)
+    int kickRollBars = 2;      // 1.2: KICK ROLL length (kickRollEnd / kickRollHit)
     double beatsPerBar = 4.0;  // quarter notes per bar (4/4 = 4, 3/4 = 3, 6/8 = 3)
     double bpm = 126.0;        // only for things set in milliseconds (flam spacing) and level compensation
 
@@ -59,6 +74,7 @@ struct Settings
             && curve == o.curve && velStartDb == o.velStartDb && swing == o.swing && pitch == o.pitch && filter == o.filter
             && space == o.space && width == o.width && clap == o.clap && crash == o.crash && kick == o.kick && fill == o.fill
             && fillLen == o.fillLen && riser == o.riser && triplet == o.triplet && voice == o.voice && kickRoll == o.kickRoll
+            && velShape == o.velShape && filterMode == o.filterMode && crashBuild == o.crashBuild && kickRollBars == o.kickRollBars
             && beatsPerBar == o.beatsPerBar && std::abs (bpm - o.bpm) < 0.25;
     }
     bool operator!= (const Settings& o) const { return ! (*this == o); }
@@ -93,9 +109,20 @@ struct Plan
     bool inRoll (double rel) const { return rel >= 0.0 && rel < len; }
     float filterHz (double rel) const
     {
-        if (! inRoll (rel) || s.filter <= 0.0f) return 20.0f;
+        if (! inRoll (rel) || s.filter <= 0.0f || s.filterMode == filterLowPass) return 20.0f;
         const double maxHz = 20.0 * std::pow (60.0, (double) s.filter);    // 100 % = 1.2 kHz, 60 % = 233 Hz
         return (float) (20.0 * std::pow (maxHz / 20.0, std::pow (progress (rel), 1.6)));
+    }
+    // 1.2: LOW-PASS OPEN. The roll starts dark and opens to full brightness at the drop, as in Sam's speed garage,
+    // minimal and hard house projects (Auto Filter low-pass from 140-1000 Hz up to 20 kHz over the roll). FILTER 100 %
+    // = starts at 150 Hz, 50 % = 1.7 kHz. Exponential in Hz, so it opens evenly to the ear.
+    static constexpr float lpOpenHz = 20000.0f;
+    float lpStartHz() const { return (float) (20000.0 * std::pow (150.0 / 20000.0, (double) s.filter)); }
+    float lowPassHz (double rel) const
+    {
+        if (! inRoll (rel) || s.filter <= 0.0f || s.filterMode != filterLowPass) return lpOpenHz;
+        const double f0 = lpStartHz();
+        return (float) (f0 * std::pow (lpOpenHz / f0, std::pow (progress (rel), 1.15)));
     }
     float send (double rel) const   { return inRoll (rel) ? (float) (s.space * std::pow (progress (rel), 1.4)) : 0.0f; }
     float spread (double rel) const { return inRoll (rel) ? (float) (s.width * progress (rel)) : 0.0f; }
@@ -112,10 +139,35 @@ inline double fillLengthBeats (const Settings& s)
 }
 
 inline float dbToGain (float db) { return std::pow (10.0f, db / 20.0f); }
+inline float juce_min0 (float x) { return x > 0.0f ? 0.0f : x; }
 
 // TRIPLETS: a rate (hits per whole note) from 1/8 up becomes its triplet (8 -> 12, 16 -> 24, 32 -> 48, 64 -> 96).
 inline int tripletRate (int r) { return r >= 8 ? r * 3 / 2 : r; }
 inline int rollVoice (const Settings& s) { return s.voice == clap || s.voice == fill ? s.voice : (int) snare; }
+
+// 1.2 FEEL: a hit's level offset (dB, <= 0) on top of the rising ramp. Measured on real builds (research.md): every
+// build had per-hit level changes of 4-6 dB around its rise (none was a flat ramp). ACCENTS: hits on the beat loudest,
+// the off-beat 1/8 a little softer, the rest softer again (tech house / most builds, lag-1 correlation about -0.4).
+// WAVE: the level swells up and down once a bar with soft/loud alternate hits (hard house: "it feels up and down,
+// and it gets bigger"). A small fixed jitter (the same every time) keeps it from sounding machine-flat.
+inline float feelDb (int shape, double t, int hitIndex)
+{
+    if (shape == velRamp) return 0.0f;
+    const double ph = t - std::floor (t + 1.0e-9);                     // position in the beat
+    const auto onGrid = [ph] (double g) { const double d = ph / g; return std::abs (d - std::round (d)) < 1.0e-4; };
+    const uint32_t h = (uint32_t) hitIndex * 2654435761u;
+    const float jitter = ((float) ((h >> 8) & 0xffff) / 65535.0f - 0.5f) * 2.0f;   // -1..1 dB, fixed
+    if (shape == velAccents)
+    {
+        const float base = onGrid (1.0) ? 0.0f : onGrid (0.5) ? -2.5f : -5.0f;
+        return juce_min0 (base + jitter);
+    }
+    // WAVE: a swell over each bar (4 beats) plus loud / soft alternate hits
+    const double bar = t / 4.0;
+    const float swell = (float) (-3.0 * (1.0 - std::cos (2.0 * 3.14159265358979 * (bar - std::floor (bar)))));   // 0..-6 dB
+    const float alt = (hitIndex & 1) ? -2.5f : 0.0f;
+    return juce_min0 (swell + alt + 0.5f * jitter);
+}
 
 // The roll's snare hit times, before fills / layers. Appends to out (relative ppq, ascending, all in [0, len)).
 inline void rollTimes (const Settings& s, double len, std::vector<double>& out)
@@ -218,13 +270,14 @@ inline void build (const Settings& in, Plan& p)
         const double x = t / p.len;
         Event e;
         e.ppq = t; e.slot = voice; e.flags = evRoll;
-        e.gain = rampGain (t) * comp;
+        e.gain = rampGain (t) * comp * dbToGain (feelDb (s.velShape, t, p.rollHits));
         e.semis = (float) (s.pitch * std::pow (x, 2.0));
         if (voice == fill && (p.rollHits & 1)) e.semis -= 5.0f;   // percussion rolls: high / low (conga slap and tone)
         e.pan = (float) ((p.rollHits & 1) ? 1.0 : -1.0) * (float) (s.width * x);
         push (e);
         ++p.rollHits;
-        if (s.kickRoll && t - lastKickRoll >= 0.25 - 1.0e-9)
+        // (from 1/8 up only: under a 1/4 roll it would be a 4/4 kick)
+        if (s.kickRoll && s.kick != kickRollEnd && s.kick != kickRollHit && s.kick != kickBuild && next - t < 0.99 && t - lastKickRoll >= 0.25 - 1.0e-9)
         {
             // the kick doubles the roll, but never faster than 1/16 notes (it would smear into a drone)
             Event k; k.ppq = t; k.slot = kick; k.flags = evRoll | evLayer;
@@ -286,18 +339,66 @@ inline void build (const Settings& in, Plan& p)
         // fillGap: nothing plays (Plan::gate)
     }
 
-    // ── The drop ──
-    if (s.crash) { Event e; e.ppq = p.len; e.slot = crash; e.gain = 1.0f; push (e); }
+    // ── 1.2: the kick in the build (never a 4/4 groove) ──
     const double bar = s.beatsPerBar;
-    if (s.kick == kickDrop) { Event e; e.ppq = p.len; e.slot = kick; push (e); }
-    if (s.kick == kickAfter || s.kick == kickAround || s.kick == kickThrough)
-        for (int b = 0; b < (int) std::round (4 * bar); ++b) { Event e; e.ppq = p.len + b; e.slot = kick; push (e); }
-    if (s.kick == kickAround || s.kick == kickThrough)
+    const double stopAt = fillQ > 0.0 && s.fill == fillGap ? p.fillStart : p.len;   // a GAP silences the kick too
+    auto addKick = [&] (double t, float g)
     {
-        // IN TILL FILL: the kick runs through the roll and stops for the fill (no fill: for the last bar)
-        const double stop = s.kick == kickAround ? 0.0 : (fillQ > 0.0 ? p.fillStart : std::max (0.0, p.len - bar));
-        for (int b = (int) std::round (-4 * bar); b < stop - 1.0e-9; ++b) { Event e; e.ppq = b; e.slot = kick; e.gain = 1.0f; push (e); }
+        if (t < 0.0 || t >= stopAt - 1.0e-9) return;
+        Event k; k.ppq = t; k.slot = kick; k.flags = evRoll | evLayer; k.gain = g;
+        k.semis = (float) (0.5 * s.pitch * std::pow (t / p.len, 2.0));
+        push (k);
+    };
+    if (s.kick == kickRollEnd || s.kick == kickRollHit)
+    {
+        // Measured (research.md): the kick comes in 1-2 bars before the drop at 1/8, and doubles to 1/16 for the last
+        // beats (tech house DS_GTH3: 1/8 from 5 beats out, 1/16 the last 1-2; house DS_VSH2: 1/16 the last 4.7 beats;
+        // speed garage projects: 1/8 for the last 1-2 bars). KICK ROLL = how many bars; 1/16 for the last 2 beats.
+        const double from = std::max (0.0, p.len - std::clamp (s.kickRollBars, 1, 8) * bar);
+        const double fast = std::max (from, p.len - 2.0);
+        int i = 0;
+        for (double t = from; t < p.len - 1.0e-9; t += (t >= fast - 1.0e-9 ? 0.25 : 0.5), ++i)
+            addKick (t, rampGain (t) * 0.95f * dbToGain ((i & 1) && t < fast ? -1.5f : 0.0f));
     }
+    else if (s.kick == kickBuild)
+    {
+        // Hard house projects (SW Hard House #1 + #2, 6 drops): single kicks that come closer: one every 2 bars, then
+        // every bar for the 2 bars before the last 2, half notes in the bar before last, then the last bar: two
+        // quarters and 1/8 notes on beats 3-4. A build figure, not a groove.
+        const int nb = std::max (1, s.lengthBars);
+        for (int b = 0; b < nb; ++b)
+        {
+            const double b0 = b * bar, fromEnd = nb - b;   // bars from the drop (1 = the last bar)
+            if (fromEnd == 1)
+            {
+                for (double t = 0.0; t < bar - 1.0e-9; t += (t >= bar - 2.0 - 1.0e-9 ? 0.5 : 1.0)) addKick (b0 + t, rampGain (b0 + t));
+            }
+            else if (fromEnd == 2) { addKick (b0, rampGain (b0)); addKick (b0 + bar * 0.5, rampGain (b0 + bar * 0.5)); }
+            else if (fromEnd <= 4) addKick (b0, rampGain (b0));
+            else if (((int) fromEnd % 2) == 0) addKick (b0, rampGain (b0));
+        }
+    }
+
+    // ── 1.2: crashes on every quarter note for the last CRASH 1/4 bars (Sam: "a crash doing the 1/4"; Splice tech
+    // house crash build: every 2 bars, then quarters for the last 2 bars; hard house projects: quarters in the last bar).
+    if (s.crash && s.crashBuild > 0)
+    {
+        const double from = std::max (0.0, p.len - std::clamp (s.crashBuild, 1, 2) * bar);
+        for (double t = from; t < stopAt - 1.0e-9; t += 1.0)
+        {
+            Event e; e.ppq = t; e.slot = crash; e.flags = evLayer;
+            e.gain = rampGain (t) * 0.8f;
+            push (e);
+        }
+        for (double t = from - 2.0 * bar; t >= 0.0 && t < from - 1.0e-9; t += bar)   // one a bar just before
+        {
+            Event e; e.ppq = t; e.slot = crash; e.flags = evLayer; e.gain = rampGain (t) * 0.7f; push (e);
+        }
+    }
+
+    // ── The drop: a crash and (DROP HIT) one kick. Nothing after it. ──
+    if (s.crash) { Event e; e.ppq = p.len; e.slot = crash; e.gain = 1.0f; push (e); }
+    if (s.kick == kickDrop || s.kick == kickRollHit) { Event e; e.ppq = p.len; e.slot = kick; push (e); }
 
     // insertion sort: the events are nearly sorted already, and std::stable_sort may allocate
     for (size_t i = 1; i < p.events.size(); ++i)
@@ -307,9 +408,8 @@ inline void build (const Settings& in, Plan& p)
         while (j > 0 && p.events[j - 1].ppq > e.ppq) { p.events[j] = p.events[j - 1]; --j; }
         p.events[j] = e;
     }
-    const bool leadIn = s.kick == kickAround || s.kick == kickThrough;
-    p.first = leadIn ? -4 * bar : 0.0;
-    p.last = p.len + (s.kick == kickAfter || leadIn ? 4 * bar : 2 * bar);
+    p.first = 0.0;
+    p.last = p.len + 2 * bar;   // the crash rings out; nothing else plays after the drop
 }
 
 // Index of the first event at or after rel (binary search).

@@ -79,8 +79,8 @@ void RollEngine::reset()
 {
     for (auto& v : voices) { v.active = false; v.smp.reset(); }
     reverb.reset();
-    for (auto* f : { &hp[0], &hp[1], &sendHp[0], &sendHp[1], &riserBp[0], &riserBp[1] }) f->clear();
-    hpHz = 20.0f; sendG = 0.0f; riserG = 0.0f; riserF = 350.0f; gateG = 1.0f; outG = settings.output;
+    for (auto* f : { &hp[0], &hp[1], &sendHp[0], &sendHp[1], &riserBp[0], &riserBp[1], &lp[0], &lp[1] }) f->clear();
+    hpHz = 20.0f; lpHz = 20000.0f; sendG = 0.0f; riserG = 0.0f; riserF = 350.0f; gateG = 1.0f; outG = settings.output;
     gapCleared = false;
     lastSource = 0; haveExpected = false; anchorValid = false; anchorBase = 0;
     auditionPpq = 0.0; freePpq = 0.0;
@@ -91,6 +91,13 @@ void RollEngine::preview (int slot)
 {
     Event e; e.slot = juce::jlimit (0, numSlots - 1, slot); e.gain = 0.8f;
     startVoice (e, 0, 0.0);
+}
+
+void RollEngine::previewSample (SamplePtr smp)
+{
+    if (smp == nullptr) return;
+    Event e; e.slot = snare; e.gain = 0.8f; e.flags = evLayer;   // evLayer: not the roll bus's own sound
+    startVoice (e, 0, 0.0, &smp);
 }
 
 int RollEngine::activeVoices() const
@@ -121,9 +128,9 @@ void RollEngine::fadeAll (int samples, bool rollOnly)
     }
 }
 
-void RollEngine::startVoice (const Event& e, int delay, double elapsed)
+void RollEngine::startVoice (const Event& e, int delay, double elapsed, const SamplePtr* override)
 {
-    const auto& sp = samples[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
+    const auto& sp = override != nullptr ? *override : samples[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
     if (sp == nullptr) return;
     const bool rev = (e.flags & evReverse) != 0;
     const auto& buf = rev ? sp->reverse : sp->data;
@@ -176,7 +183,8 @@ void RollEngine::startVoice (const Event& e, int delay, double elapsed)
     v.gl = g * std::cos (th) * juce::MathConstants<float>::sqrt2;
     v.gr = g * std::sin (th) * juce::MathConstants<float>::sqrt2;
     v.slot = e.slot; v.delay = juce::jmax (0, delay);
-    v.rollBus = e.slot == snare || e.slot == clap || e.slot == fill || (e.flags & evRoll) != 0;   // a KICK ROLL rides the sweep too
+    v.rollBus = override == nullptr && (e.slot == snare || e.slot == clap || e.slot == fill || (e.flags & evRoll) != 0);   // a KICK ROLL rides the sweep too
+    if (override != nullptr) { v.gl = v.gr = 0.8f; }
     v.fadeOut = -1; v.fadeOutLen = 1;
     const bool partWay = src > 0.0;
     v.fadeInLen = partWay ? (int) (sr * (rev && elapsed <= 0.0 ? 0.01 : 0.004)) : 0;
@@ -304,7 +312,7 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
 void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, double windowFrom, bool)
 {
     const double qps = curBpm / 60.0 / sr;
-    float tHp = 20.0f, tSend = 0.0f, tRiser = 0.0f, tRiserF = 350.0f, tGate = 1.0f;
+    float tHp = 20.0f, tLp = 20000.0f, tSend = 0.0f, tRiser = 0.0f, tRiserF = 350.0f, tGate = 1.0f;
     if (anchorValid)
     {
         const double relFrom = windowFrom - anchorPpq, relTo = ppq + m * qps - anchorPpq;
@@ -316,13 +324,16 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
             startVoice (e, off, 0.0);
         }
         const double mid = ppq + 0.5 * m * qps - anchorPpq;
-        tHp = plan.filterHz (mid); tSend = plan.send (mid); tRiser = plan.riserLevel (mid); tRiserF = plan.riserHz (mid);
+        tHp = plan.filterHz (mid); tLp = plan.lowPassHz (mid); tSend = plan.send (mid); tRiser = plan.riserLevel (mid); tRiserF = plan.riserHz (mid);
         tGate = plan.gate (mid);
     }
 
     // per-piece smoothing (~15 ms) of the sweeps
     const float c = 1.0f - std::exp (-(float) m / (float) (0.015 * sr));
     hpHz += (tHp - hpHz) * c;
+    lpHz = std::exp (std::log (lpHz) + (std::log (tLp) - std::log (lpHz)) * c);   // smoothed in octaves
+    const bool lowPass = plan.s.filterMode == filterLowPass;
+    if (lowPass) for (auto& f : lp) f.set (lpHz, 0.707f, sr);
     sendG += (tSend - sendG) * c;
     riserG += (tRiser - riserG) * c;
     riserF += (tRiserF - riserF) * c;
@@ -375,6 +386,11 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
         float lp, bp, h;
         hp[0].tick (rl[i], lp, bp, h); rl[i] = h;
         hp[1].tick (rr[i], lp, bp, h); rr[i] = h;
+        if (lowPass)
+        {
+            this->lp[0].tick (rl[i], lp, bp, h); rl[i] = lp;
+            this->lp[1].tick (rr[i], lp, bp, h); rr[i] = lp;
+        }
         sendHp[0].tick (rl[i] * sendG, lp, bp, h); sl[i] = h * 0.8f;
         sendHp[1].tick (rr[i] * sendG, lp, bp, h); srr[i] = h * 0.8f;
     }
@@ -404,6 +420,7 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
             for (auto& v : voices) if (v.active && v.rollBus) { v.active = false; v.smp.reset(); }
             reverb.reset();
             for (auto& f : hp) f.clear();
+            for (auto& f : this->lp) f.clear();
             for (auto& f : sendHp) f.clear();
             gapCleared = true;
         }

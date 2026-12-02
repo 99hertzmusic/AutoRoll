@@ -65,6 +65,7 @@ public:
     void setSample (int slot, SamplePtr s) { if (slot >= 0 && slot < numSlots) samples[(size_t) slot] = std::move (s); }
     void setAudition (bool on) { audition = on; }
     void preview (int slot);   // one hit of a slot's sound right now (auditioning a new sound while stopped)
+    void previewSample (SamplePtr s);   // DRUM FINDER: one hit of a sound that isn't in a slot (yet)
 
     // noteOffsets: sample offsets of MIDI note-ons in this block (ascending). L / R are overwritten.
     void process (float* L, float* R, int n, const Transport& t, const int* noteOffsets = nullptr, int numNotes = 0);
@@ -117,7 +118,7 @@ private:
 
     void rebuildIfNeeded (double bpm, double beatsPerBar);
     void renderPiece (float* L, float* R, int start, int m, double ppq, double windowFrom, bool timeRunning);
-    void startVoice (const Event& e, int delay, double elapsedSamples);
+    void startVoice (const Event& e, int delay, double elapsedSamples, const SamplePtr* override = nullptr);
     void fadeAll (int samples, bool rollOnly = false);
     void catchUp (double rel);
     double samplesPerQuarter() const { return sr * 60.0 / juce::jmax (1.0, curBpm); }
@@ -133,9 +134,9 @@ private:
     int maxBlockSize = 512;
     juce::AudioBuffer<float> bus;              // 0/1 roll, 2/3 drop, 4/5 reverb send
     juce::Reverb reverb;
-    SVF hp[2], sendHp[2], riserBp[2];
+    SVF hp[2], sendHp[2], riserBp[2], lp[2];   // lp: 1.2 LOW-PASS OPEN
     juce::Random noise { 99 };
-    float hpHz = 20.0f, sendG = 0.0f, riserG = 0.0f, riserF = 350.0f, gateG = 1.0f, outG = 1.0f;
+    float hpHz = 20.0f, lpHz = 20000.0f, sendG = 0.0f, riserG = 0.0f, riserF = 350.0f, gateG = 1.0f, outG = 1.0f;
     bool gapCleared = false;
 
     // timeline state

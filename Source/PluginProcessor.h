@@ -5,11 +5,12 @@
 #include "RollEngine.h"
 #include "Licence/Licence.h"
 #include "Finder/DrumLibrary.h"
+#include "Finder/FinderHost.h"
 
-// AutoRoll 1.0: host-synced snare roll / build-up instrument. Set the drop (a bar, or a MIDI note that starts the roll),
+// AutoRoll: host-synced snare roll / build-up instrument. Set the drop (a bar, or a MIDI note that starts the roll),
 // pick a style, and it plays the roll, the fill, the kick and the crash. Free / upgrade split: Features.h. Locked
 // settings stay in the session but don't play (effectiveSettings()).
-class AutoRollAudioProcessor final : public juce::AudioProcessor, private juce::Timer
+class AutoRollAudioProcessor final : public juce::AudioProcessor, public FinderHost, private juce::Timer
 {
 public:
     AutoRollAudioProcessor();
@@ -51,8 +52,17 @@ public:
     // A session saved with upgrade settings (other style, rises, extras, sounds) that differ from the defaults.
     bool usesUpgradeSettings() const;
 
-    // ── DRUM FINDER (one library per process; the same index + folders as AutoDrums) ──
-    juce::SharedResourcePointer<df::DrumLibrary> library;
+    // ── DRUM FINDER (FinderHost::library: one index per process, the same index + folders as AutoDrums) ──
+    // FinderHost: the browser (Finder/FinderPanel, from AutoDrums) loads into a slot through these.
+    bool finderUnlocked() const override { return unlocked.load(); }
+    int finderCategory (int slot) const override { return slotCategory (slot); }
+    juce::String finderPath (int slot) const override;
+    juce::String finderName (int slot) const override;
+    df::Features finderFeatures (int slot) const override;
+    bool finderLoad (int slot, const juce::File& f) override;
+    void finderPreview (const juce::File& f) override;
+    bool finderPlaying() const override { return playing.load(); }
+    bool finderLocked (int) const override { return ! ar::gate::sounds (unlocked.load()); }
 
     // ── Settings ────────────────────────────────────────────────────────────
     roll::EngineSettings rawSettings() const;                        // what the dials say
@@ -116,6 +126,9 @@ private:
     bool lastUnlocked = false;
 
     std::atomic<int> previewRequest { -1 };
+    roll::SamplePtr pendingPreview;                 // DRUM FINDER audition (sampleLock)
+    std::vector<roll::SamplePtr> previewKeep;       // the last few auditions stay alive here, so the audio thread never frees one
+    std::atomic<bool> playing { false };
     std::atomic<double> lastBpm { 126.0 }, lastBpb { 4.0 };
     std::vector<int> noteOffsets;
     std::vector<std::pair<const char*, std::atomic<float>*>> rawParams;   // id -> value, filled once
