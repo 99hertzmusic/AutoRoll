@@ -204,9 +204,12 @@ DrumLibrary::DrumLibrary() : juce::Thread ("AutoDrums DRUM FINDER")
 {
     juce::MessageManager::callAsync ([] {});   // make sure a message manager exists for change messages
     snap = std::make_shared<Snapshot>();
-    loadSettings();
-    startThread (juce::Thread::Priority::low);
-    rescan();
+    loadSettings();   // our own settings file in Application Support only; no sample folder is read here
+}
+
+void DrumLibrary::start()
+{
+    if (! started.load()) rescan();
 }
 
 DrumLibrary::~DrumLibrary()
@@ -236,6 +239,7 @@ void DrumLibrary::rescan()
 {
     again = true;
     cancel = scanning.load();   // a scan in progress stops and starts over with the new folders
+    if (! started.exchange (true)) startThread (juce::Thread::Priority::low);
     notify();
 }
 
@@ -540,6 +544,7 @@ void DrumLibrary::scan()
 bool DrumLibrary::allowed (const Snapshot& s, int idx, bool unlocked) const
 {
     if (idx < 0 || idx >= (int) s.entries.size()) return false;
+    if (s.entries[(size_t) idx].cat == loop) return false;          // one-shots only (Sam, 1 Dec): loops never show, play or get picked
     if (! ad::gate::drumFinder (unlocked)) return false;          // Features.h: DRUM FINDER is in the upgrade
     if (unlocked) return true;
     const int r = s.entries[(size_t) idx].root;                    // (if DRUM FINDER is ever made free again:)
@@ -612,14 +617,17 @@ std::vector<std::pair<int, float>> DrumLibrary::similarTo (const Snapshot& s, co
     return out;
 }
 
-std::vector<int> DrumLibrary::shuffleKit (const Snapshot& s, const std::vector<KitLane>& lanes, bool unlocked, juce::Random& rng) const
+// SHUFFLE KIT "character" features (namespace scope: MSVC won't use a lambda-captured local constexpr as a template argument)
+static constexpr int ch[] = { fCentroid, fFlatness, fDecay, fHigh, fMfcc0 };
+static constexpr int nch = 5;
+
+std::vector<int> DrumLibrary::shuffleKit (const Snapshot& s, const std::vector<KitLane>& lanes, bool unlocked, juce::Random& rng,
+                                         const std::function<bool (int)>& scope) const
 {
     // A kit "suits" when its sounds have the same character relative to their own kind: a bright, short, noisy kick
     // goes with a bright, short, noisy snare. Character = brightness, noisiness, decay, top end and the first timbre
     // band, each as a z-score inside its own category. Sounds from the same pack as a sound already in the kit count
     // as closer still. Each lane then picks at random from its few closest matches, so every press gives a new kit.
-    constexpr int ch[] = { fCentroid, fFlatness, fDecay, fHigh, fMfcc0 };
-    constexpr int nch = 5;
     std::vector<int> result (lanes.size(), -1);
     std::array<std::array<float, nch>, numCats> mu {}, sd {};
     std::array<bool, numCats> haveStats {};
@@ -631,7 +639,7 @@ std::vector<int> DrumLibrary::shuffleKit (const Snapshot& s, const std::vector<K
         for (int i : s.byCat[(size_t) c]) { auto& f = s.entries[(size_t) i].feat; if (! f.valid) continue; ++cnt; for (int k = 0; k < nch; ++k) m[k] += f.v[(size_t) ch[k]]; }
         for (int k = 0; k < nch; ++k) m[k] /= juce::jmax (1, cnt);
         for (int i : s.byCat[(size_t) c]) { auto& f = s.entries[(size_t) i].feat; if (! f.valid) continue; for (int k = 0; k < nch; ++k) { const double d = f.v[(size_t) ch[k]] - m[k]; v[k] += d * d; } }
-        for (int k = 0; k < nch; ++k) { mu[(size_t) c][(size_t) k] = (float) m[k]; sd[(size_t) c][(size_t) k] = (float) juce::jmax (1.0e-3, std::sqrt (v[k] / juce::jmax (1, cnt))); }
+        for (int k = 0; k < nch; ++k) { mu[(size_t) c][(size_t) k] = (float) m[k]; sd[(size_t) c][(size_t) k] = (float) juce::jmax (1.0e-3, std::sqrt ((double) v[k] / (double) juce::jmax (1, cnt))); }
     };
     auto character = [&] (int i)
     {
@@ -651,7 +659,7 @@ std::vector<int> DrumLibrary::shuffleKit (const Snapshot& s, const std::vector<K
         if (lanes[l].keep) { result[l] = lanes[l].current; continue; }
         std::vector<std::pair<float, int>> cand;
         for (int i : s.byCat[(size_t) juce::jlimit (0, numCats - 1, lanes[l].cat)])
-            if (s.entries[(size_t) i].feat.valid && allowed (s, i, unlocked) && i != lanes[l].current) cand.push_back ({ 0.0f, i });
+            if (s.entries[(size_t) i].feat.valid && allowed (s, i, unlocked) && i != lanes[l].current && (! scope || scope (i))) cand.push_back ({ 0.0f, i });
         if (cand.empty()) continue;
         if (anchors.empty())
         {

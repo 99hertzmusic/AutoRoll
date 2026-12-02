@@ -176,7 +176,7 @@ void RollEngine::startVoice (const Event& e, int delay, double elapsed)
     v.gl = g * std::cos (th) * juce::MathConstants<float>::sqrt2;
     v.gr = g * std::sin (th) * juce::MathConstants<float>::sqrt2;
     v.slot = e.slot; v.delay = juce::jmax (0, delay);
-    v.rollBus = e.slot == snare || e.slot == clap || e.slot == fill;
+    v.rollBus = e.slot == snare || e.slot == clap || e.slot == fill || (e.flags & evRoll) != 0;   // a KICK ROLL rides the sweep too
     v.fadeOut = -1; v.fadeOutLen = 1;
     const bool partWay = src > 0.0;
     v.fadeInLen = partWay ? (int) (sr * (rev && elapsed <= 0.0 ? 0.01 : 0.004)) : 0;

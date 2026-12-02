@@ -2,6 +2,8 @@
 //   AutoRollTest <outdir> [quick]     every test; demos, UI snapshots and the drag-out files go to <outdir>
 //   AutoRollTest ui <outdir>          UI snapshots only
 //   AutoRollTest demos <outdir>       the demo WAVs only
+//   AutoRollTest styles <outdir>      1.1: every style as an 8-bar build into a drop (+ the near-twins back to back)
+//   AutoRollTest golden               prints the original 5 styles' render hashes (goldenHashes)
 // Tests: roll timing curves (STEPS / SMOOTH / swing / fills / gap / drop / time signatures), sample-accurate sync
 // across block sizes, cycle loops (host-split and mid-block), jumps, no clicks (sine-probe second difference), free
 // gating, state, saved upgrade settings, DRUM FINDER browsing + the shared index location, drag-out, CPU.
@@ -11,6 +13,7 @@
 #include "LicenceTests.h"
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 
 using namespace roll;
 using hztest::expect;
@@ -204,6 +207,70 @@ static void planTests()
         s.curveType = smooth; Plan q; build (s, q);
         expect ((int) p.events.size() <= maxEvents && (int) q.events.size() <= maxEvents && p.events.size() > 500,
                 "16 bars 1/2>1/64 + clap: " + juce::String ((int) p.events.size()) + " / " + juce::String ((int) q.events.size()) + " events, under the cap");
+    }
+}
+
+// ── 1.1: triplets, roll voice, kick roll, kick in till fill ──────────────────
+static void planTests11()
+{
+    std::printf ("\n== 1.1 roll features ==\n");
+    {
+        Settings s; s.lengthBars = 4; s.startDiv = 8; s.endDiv = 16; s.curve = 0.5f; s.triplet = tripletEnd;
+        Plan p; build (s, p);
+        const auto t = snareTimes (p);
+        // 2 sections share 16 beats evenly: 8 beats of 1/8 (16 hits) then 8 beats of 1/16T (48 hits)
+        bool ok = t.size() == 16 + 48;
+        for (int i = 0; ok && i < 16; ++i) ok = near (t[(size_t) i], 0.5 * i);
+        for (int i = 0; ok && i < 48; ++i) ok = near (t[(size_t) (16 + i)], 8.0 + i / 6.0, 1.0e-9);
+        expect (ok, "TRIPLETS END: 1/8 then 1/16T (6 per beat) = " + juce::String ((int) t.size()) + " hits");
+        s.triplet = tripletAll; build (s, p);
+        const auto a = snareTimes (p);
+        expect (a.size() == 24 + 48 && near (a[1], 1.0 / 3.0), "TRIPLETS ALL: 1/8T then 1/16T (" + juce::String ((int) a.size()) + " hits)");
+        s.triplet = tripletEnd; s.swing = 0.62f; build (s, p);
+        const auto w = snareTimes (p);
+        expect (near (w[1], 0.62, 1.0e-6) && near (w[17], 8.0 + 1.0 / 6.0), "SWING moves the 1/8 part, never the triplets");
+        // every combination stays ascending, speeding up, inside the roll
+        int bad = 0;
+        for (int L : lengthChoices) for (int a0 : startChoices) for (int b0 : endChoices) for (int tr : { 1, 2 }) for (int ct : { 0, 1 })
+        {
+            Settings x; x.lengthBars = L; x.startDiv = a0; x.endDiv = b0; x.triplet = tr; x.curveType = ct;
+            Plan q; build (x, q);
+            const auto tt = snareTimes (q);
+            if (tt.empty() || ! near (tt[0], 0.0) || tt.back() >= q.len || (int) q.events.size() > maxEvents) { ++bad; continue; }
+            for (size_t i = 2; i < tt.size(); ++i) if (tt[i] <= tt[i - 1] || tt[i] - tt[i - 1] > tt[i - 1] - tt[i - 2] + 1.0e-9) { ++bad; break; }
+        }
+        expect (bad == 0, "TRIPLETS: every length / rate / END-ALL / steps-smooth combo is ascending and speeds up (" + juce::String (bad) + " bad)");
+    }
+    {
+        Settings s = techHouse(); s.voice = clap; s.clap = true;
+        Plan p; build (s, p);
+        int onClap = 0, onSnare = 0;
+        for (auto& e : p.events) if (e.flags & evRoll) { onClap += e.slot == clap; onSnare += e.slot == snare; }
+        expect (onClap == p.rollHits && onSnare == 0, "VOICE CLAP: the roll plays on the clap (no double layer): " + juce::String (onClap));
+        s.voice = fill; build (s, p);
+        int perc = 0; bool alt = true; int i = 0;
+        for (auto& e : p.events) if ((e.flags & evRoll) && e.slot == fill) { ++perc; const float base = (float) (s.pitch * std::pow (e.ppq / p.len, 2.0)); alt &= std::abs (e.semis - (base - ((i++ & 1) ? 5.0f : 0.0f))) < 1.0e-4f; }
+        expect (perc == p.rollHits && alt, "VOICE PERC: the roll plays on the FILL / TOM slot, high / low");
+    }
+    {
+        Settings s = techHouse(); s.kickRoll = true; s.fill = fillGap; s.fillLen = 1;
+        Plan p; build (s, p);
+        std::vector<double> k;
+        for (auto& e : p.events) if (e.slot == kick && (e.flags & evRoll)) k.push_back (e.ppq);
+        bool ok = ! k.empty();
+        for (size_t i = 1; ok && i < k.size(); ++i) ok = k[i] - k[i - 1] >= 0.25 - 1.0e-9;
+        expect (ok && k.size() == 16 + 16 + 16 + 12, "KICK ROLL: doubles the roll up to 1/16 notes (" + juce::String ((int) k.size()) + " kicks), none in the gap");
+        expect (k.back() < 31.0, "KICK ROLL stops for the gap");
+    }
+    {
+        Settings s = techHouse(); s.kick = kickThrough; s.fill = fillGap; s.fillLen = 1;
+        Plan p; build (s, p);
+        int before = 0, during = 0, after = 0; double lastIn = -1;
+        for (auto& e : p.events) if (e.slot == kick) { if (e.ppq < 0) ++before; else if (e.ppq < 32) { ++during; lastIn = e.ppq; } else ++after; }
+        expect (before == 16 && during == 31 && after == 16 && near (lastIn, 30.0), "KICK IN TILL FILL: 4 bars before, through the roll till the 1-beat gap, back on the drop");
+        s.fill = fillNone; build (s, p);
+        during = 0; for (auto& e : p.events) if (e.slot == kick && e.ppq >= 0 && e.ppq < 32) ++during;
+        expect (during == 28, "KICK IN TILL FILL, no fill: out for the last bar (" + juce::String (during) + ")");
     }
 }
 
@@ -578,10 +645,10 @@ static void processorTests (const juce::File& outDir)
         const auto st = p->library->status();
         expect (st.sounds == 5, "indexed 5 sounds (" + juce::String (st.sounds) + ")");
         auto bi = p->browseInfo (snare);
-        expect (bi.total == 5 + 3 && bi.pos == 0, "snare slot browses 5 built-ins + 3 finder snares (" + juce::String (bi.total) + ")");
+        expect (bi.total == 8 + 3 && bi.pos == 0, "snare slot browses 8 built-ins + 3 finder snares (" + juce::String (bi.total) + ")");
         juce::StringArray names;
-        for (int i = 0; i < 8; ++i) { p->step (snare, 1); names.add (p->current (snare)->name); }
-        expect (names[4] == "Snare A" && names[7] == "Garagey", "NEXT walks built-ins then DRUM FINDER, then wraps: " + names.joinIntoString (", "));
+        for (int i = 0; i < 11; ++i) { p->step (snare, 1); names.add (p->current (snare)->name); }
+        expect (names[6] == "Crunch" && names[7] == "Snare A" && names[10] == "Garagey", "NEXT walks built-ins then DRUM FINDER, then wraps: " + names.joinIntoString (", "));
         p->step (snare, -1);
         expect (p->current (snare)->name == "Snare C", "PREV goes back (wraps to the last finder snare)");
         p->similar (snare);
@@ -682,11 +749,263 @@ static void snapshots (const juce::File& outDir)
     snap ("ui-4-uk-garage.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (2); p.selectedSlot = 4; });
     snap ("ui-5-trance-build.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (3); });
     snap ("ui-6-hard-house-midi.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (4); p.setParam ("trigger", 1); });
-    snap ("ui-7-upgrade-panel.png", hz::LicenceInfo::none, nullptr, [] (AutoRollAudioProcessorEditor& e) { e.openPro ("ALL 5 STYLES ARE IN THE UPGRADE"); });
+    snap ("ui-7-upgrade-panel.png", hz::LicenceInfo::none, nullptr, [] (AutoRollAudioProcessorEditor& e) { e.openPro ("13 MORE STYLES ARE IN THE UPGRADE"); });
+    snap ("ui-9-style-browser.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (5); }, [] (AutoRollAudioProcessorEditor& e) { e.showBrowser (true); });
+    snap ("ui-10-style-browser-free.png", hz::LicenceInfo::none, nullptr, [] (AutoRollAudioProcessorEditor& e) { e.showBrowser (true); });
+    snap ("ui-11-speed-garage.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (5); });
+    snap ("ui-12-afro-house.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (11); p.selectedSlot = 4; });
+    snap ("ui-13-big-room.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (13); p.selectedSlot = 3; });
+    snap ("ui-14-jungle.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (9); });
+    snap ("ui-15-techno.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (8); });
     snap ("ui-8-drum-finder.png", hz::LicenceInfo::pro, nullptr, [] (AutoRollAudioProcessorEditor& e)
     {
         hztest::clickButton (e, "DRUM FINDER");
     });
+}
+
+// ── Golden renders: the original 5 styles must render bit-identically forever (old sessions sound the same) ──
+static juce::uint64 audioHash (const juce::AudioBuffer<float>& b)
+{
+    juce::uint64 h = 1469598103934665603ull;
+    for (int c = 0; c < b.getNumChannels(); ++c)
+    {
+        const auto* d = reinterpret_cast<const juce::uint8*> (b.getReadPointer (c));
+        for (size_t i = 0; i < (size_t) b.getNumSamples() * sizeof (float); ++i) { h ^= d[i]; h *= 1099511628211ull; }
+    }
+    return h ^ (juce::uint64) b.getNumSamples();
+}
+
+static juce::uint64 styleHash (int style, bool u)
+{
+    auto p = makeProc (u ? hz::LicenceInfo::pro : hz::LicenceInfo::none, 48000.0);
+    p->applyStyle (style);
+    const auto s = p->effectiveSettings (u);
+    return audioHash (p->renderOffline (48000.0, styles[style].bpm, -16.0, s.plan.lengthBars * 4.0 + 8.0, u));
+}
+
+static const juce::uint64 goldenHashes[] = {   // AutoRoll 1.0.0 renders (arm64 test build), 2 Dec 2026
+    0x745dbfb3d9286d25ull, 0xa6a0f1966e757764ull, 0x00a6600f2e698739ull, 0x2c04c8f4fc9dc812ull, 0x1c1f88b53a39cd8aull };
+static const juce::uint64 goldenFree = 0xd9f71f60fe6d0593ull;
+
+static void styleTests()
+{
+    std::printf ("\n== Styles (1.1) ==\n");
+    expect (numStyles == 14 && numOriginalStyles == 5, "14 styles (5 from 1.0 + 9 new)");
+    const char* orig[] = { "TECH HOUSE", "HOUSE", "UK GARAGE", "TRANCE BUILD", "HARD HOUSE" };
+    bool order = true; for (int i = 0; i < 5; ++i) order &= juce::String (styles[i].name) == orig[i];
+    expect (order, "the original 5 keep their indices 0-4 (sessions save the index)");
+    {
+        bool same = true; juce::String bad;
+        for (int st = 0; st < 5; ++st) if (styleHash (st, true) != goldenHashes[st]) { same = false; bad << styles[st].name << " "; }
+        expect (same, "the original 5 styles render bit-identically to 1.0.0 " + bad);
+        expect (styleHash (0, false) == goldenFree, "the free TECH HOUSE render is bit-identical to 1.0.0");
+    }
+    {
+        // distinct: every style's roll (hit times, voice, triplets, kick, fill, drop) is different from every other
+        std::vector<juce::String> sig;
+        for (int st = 0; st < numStyles; ++st)
+        {
+            auto p = makeProc (hz::LicenceInfo::pro);
+            p->applyStyle (st);
+            auto e = p->effectiveSettings (true);
+            e.plan.bpm = styles[st].bpm;
+            Plan q; build (e.plan, q);
+            juce::String x;
+            for (auto& ev : q.events) x << juce::String (ev.ppq, 4) << ":" << ev.slot << ":" << (int) ev.flags << " ";
+            sig.push_back (x);
+        }
+        int dup = 0; juce::String pairs;
+        for (int a = 0; a < numStyles; ++a) for (int b = a + 1; b < numStyles; ++b) if (sig[(size_t) a] == sig[(size_t) b]) { ++dup; pairs << styles[a].name << "=" << styles[b].name << " "; }
+        expect (dup == 0, "all 14 styles have different onset patterns " + pairs);
+        // near-twins differ in the ways that matter (swing / triplets, clap layer, pitch, gap, ladder, tempo)
+        auto& h = styles[1]; auto& sg = styles[5]; auto& hh = styles[4];
+        expect (sg.swing > 0.6f && sg.triplet == tripletEnd && h.swing == 0.5f && hh.swing == 0.5f, "SPEED GARAGE shuffles (62%) + triplet end; HOUSE / HARD HOUSE straight");
+        expect (h.clap && hh.clap && ! sg.clap && h.pitch < sg.pitch && sg.pitch < hh.pitch, "clap: house + hard house layer it, speed garage doesn't; pitch rise house 0 < speed garage 2 < hard house 7");
+        expect (h.bpm < sg.bpm && sg.bpm < hh.bpm, "tempo: house 124, speed garage 135, hard house 145");
+    }
+    {
+        // every style plays (audio), all different renders
+        std::set<juce::uint64> hashes; bool loud = true;
+        for (int st = 0; st < numStyles; ++st)
+        {
+            auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+            p->applyStyle (st);
+            const auto e = p->effectiveSettings (true);
+            auto a = p->renderOffline (48000.0, styles[st].bpm, -4.0, e.plan.lengthBars * 4.0 + 8.0, true);
+            loud &= rms (a) > 1.0e-3;
+            hashes.insert (audioHash (a));
+        }
+        expect (loud && (int) hashes.size() == numStyles, "every style renders audio, 14 different renders");
+    }
+    {
+        auto p = makeProc (hz::LicenceInfo::pro);
+        p->applyStyle (9);
+        expect (p->source (snare).builtin == 5 && p->current (snare)->name == "Break", "JUNGLE / DNB loads the break snare");
+        p->applyStyle (11);
+        expect (p->source (fill).builtin == 3 && p->current (fill)->name == "Conga" && p->source (snare).builtin == 0, "AFRO HOUSE loads the conga (and the default snare back)");
+        p->applyStyle (7);
+        expect (p->current (clap)->name == "Hard" && (int) std::lround (p->param ("voice")) == 1 && p->param ("kickRoll") > 0.5f, "HARD DANCE: hard clap, rolls on the clap, kick roll");
+        // your own sound stays put when you change style
+        auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("autoroll-own-snare.wav");
+        {
+            juce::AudioBuffer<float> b (1, 4800); for (int i = 0; i < 4800; ++i) b.setSample (0, i, 0.5f * std::sin (i * 0.3f) * (1.0f - i / 4800.0f));
+            juce::WavAudioFormat w; std::unique_ptr<juce::FileOutputStream> os (f.createOutputStream()); os->setPosition (0); os->truncate();
+            std::unique_ptr<juce::AudioFormatWriter> wr (w.createWriterFor (os.get(), 48000.0, 1, 16, {}, 0)); os.release(); wr->writeFromAudioSampleBuffer (b, 0, 4800);
+        }
+        p->loadFile (snare, f);
+        p->applyStyle (9);
+        expect (p->source (snare).path == f.getFullPathName(), "a snare of your own stays when the style changes");
+        f.deleteFile();
+    }
+    {
+        // free: only TECH HOUSE; the 1.1 features are locked like the other extras
+        bool locked = true; for (int st = 1; st < numStyles; ++st) locked &= ! ar::gate::style (st, false);
+        expect (locked && ar::gate::style (0, false), "free: TECH HOUSE only, the other 13 need the upgrade");
+        auto p = makeProc (hz::LicenceInfo::none);
+        p->applyStyle (13);
+        const auto e = p->effectiveSettings (false);
+        expect (e.plan.voice == snare && ! e.plan.kickRoll && e.plan.triplet == tripletOff, "free: no roll voice / kick roll / triplets (saved, not played)");
+        expect (p->usesUpgradeSettings(), "a session with BIG ROOM settings shows the upgrade note when free");
+    }
+    {
+        // state: a 1.1 style comes back exactly
+        auto p = makeProc (hz::LicenceInfo::pro);
+        p->applyStyle (5); p->setParam ("triplet", 2);
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto q = makeProc (hz::LicenceInfo::pro);
+        q->setStateInformation (mb.getData(), (int) mb.getSize());
+        bool same = true;
+        for (auto* prm : p->getParameters())
+            if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
+                if (auto* r2 = q->apvts.getParameter (r->getParameterID())) same &= std::abs (r->getValue() - r2->getValue()) < 1.0e-6f;
+        expect (same && (int) std::lround (q->param ("style")) == 5 && q->source (snare).builtin == 4, "state: SPEED GARAGE + TRIPLETS ALL + its snare come back");
+        expect (audioHash (p->renderOffline (48000.0, 135.0, -4.0, 40.0, true)) == audioHash (q->renderOffline (48000.0, 135.0, -4.0, 40.0, true)), "state: the reloaded session renders bit-identically");
+
+        // a 1.0 session (no triplet / voice / kickRoll params, version 1.0.0) opens and sounds exactly the same
+        for (int st = 0; st < 5; ++st)
+        {
+            auto o = makeProc (hz::LicenceInfo::pro);
+            o->applyStyle (st);
+            o->getStateInformation (mb);
+            auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+            for (auto* id : { "triplet", "voice", "kickRoll" })
+                for (auto* c = xml->getFirstChildElement(); c != nullptr; c = c->getNextElement())
+                    if (c->getStringAttribute ("id") == id) { xml->removeChildElement (c, true); break; }
+            xml->setAttribute ("version", "1.0.0");
+            juce::MemoryBlock old; juce::AudioProcessor::copyXmlToBinary (*xml, old);
+            auto n = makeProc (hz::LicenceInfo::pro, 48000.0);
+            n->applyStyle (13);   // something else first: the old session must replace it all
+            n->setStateInformation (old.getData(), (int) old.getSize());
+            const auto e = n->effectiveSettings (true);
+            const auto h = audioHash (n->renderOffline (48000.0, styles[st].bpm, -16.0, e.plan.lengthBars * 4.0 + 8.0, true));
+            expect (h == goldenHashes[st] && (int) std::lround (n->param ("style")) == st, juce::String ("a 1.0 session with ") + styles[st].name + " opens as " + styles[st].name + " and renders bit-identically");
+        }
+    }
+}
+
+// ── Style demos (TO CHECK): an 8-bar build into a 4-bar drop over a kick + bass bed ──
+struct Bed { bool kick4; bool breakbeat; bool twoStep; };
+static Bed bedFor (int st)
+{
+    const auto& s = styles[st];
+    Bed b { false, false, false };
+    if (s.kick == kickDrop) { if (s.group == groupBreaks) b.breakbeat = true; else b.twoStep = true; }
+    else b.kick4 = s.kick == kickOff;
+    return b;
+}
+
+static juce::AudioBuffer<float> styleDemo (int st, double rate)
+{
+    auto p = makeProc (hz::LicenceInfo::pro, rate);
+    p->applyStyle (st);
+    const auto e = p->effectiveSettings (true);
+    const double bpm = styles[st].bpm, bar = 4.0, len = e.plan.lengthBars * bar;
+    const double ctx = std::max (8.0 * bar, len);          // at least 8 bars of build (the roll sits at the end)
+    const double from = len - ctx, to = len + 4.0 * bar;   // then 4 bars of drop
+    auto a = p->renderOffline (rate, bpm, from, to, true);
+    const double spq = rate * 60.0 / bpm;
+    const auto bed = bedFor (st);
+    const bool plugKickBefore = e.plan.kick == kickAround || e.plan.kick == kickThrough;
+    // the bed: a sine kick where the plugin's own kick isn't playing, and a sub bass (offbeat 8ths; long notes for breaks)
+    auto addKick = [&] (double rel, float g)
+    {
+        const int i0 = (int) std::lround ((rel - from) * spq);
+        for (int i = 0; i < (int) (rate * 0.3) && i0 + i < a.getNumSamples(); ++i)
+        {
+            if (i0 + i < 0) continue;
+            const double t = i / rate;
+            const double ph = 2.0 * juce::MathConstants<double>::pi * (50.0 * t + (110.0 / 30.0) * (1.0 - std::exp (-30.0 * t)));
+            const float v = g * 0.8f * (float) (std::sin (ph) * std::exp (-t * 9.0));
+            a.addSample (0, i0 + i, v); a.addSample (1, i0 + i, v);
+        }
+    };
+    const double leadStart = plugKickBefore ? -4.0 * bar : 0.0;
+    for (double b = std::ceil (from); b < to; b += 1.0)
+    {
+        const bool preRoll = b < 0.0, inDrop = b >= len;
+        if (preRoll && b < leadStart) addKick (b, 1.0f);                // groove before the plugin's own kick lead-in
+        if (inDrop && bed.kick4) addKick (b, 1.0f);
+    }
+    for (double barStart = len; barStart < to; barStart += bar)
+    {
+        if (bed.breakbeat) { addKick (barStart, 1.0f); addKick (barStart + 2.5, 0.9f); }
+        if (bed.twoStep)   { addKick (barStart, 1.0f); addKick (barStart + 2.75, 0.85f); }
+    }
+    if (bed.breakbeat || bed.twoStep) for (double b = std::ceil (from); b < std::min (0.0, to); b += bar) { addKick (b, 1.0f); addKick (b + (bed.breakbeat ? 2.5 : 2.75), 0.85f); }
+    // sub bass: out during the roll (it comes back on the drop)
+    const double notes[] = { 43.65, 43.65, 49.0, 38.89 };   // F1 F1 G1 D#1
+    for (int i = 0; i < a.getNumSamples(); ++i)
+    {
+        const double rel = from + i / spq;
+        if (rel >= 0.0 && rel < len) continue;
+        const int barIdx = (int) std::floor ((rel - from) / bar);
+        const double f = notes[barIdx & 3];
+        const double inBeat = rel - std::floor (rel);
+        double env;
+        if (bed.breakbeat) env = 0.9;                                          // rolling sub
+        else env = inBeat >= 0.5 ? std::exp (-(inBeat - 0.5) * 3.0) : 0.0;    // offbeat 8th bass
+        if (env <= 0.0) continue;
+        const double t = i / rate;
+        float v = (float) (0.32 * env * std::sin (2.0 * juce::MathConstants<double>::pi * f * t));
+        const double edge = std::min (inBeat < 0.5 ? 1.0 : (inBeat - 0.5) * spq / 200.0, 1.0);
+        v *= (float) edge;
+        a.addSample (0, i, v); a.addSample (1, i, v);
+    }
+    const float peak = juce::jmax (a.getMagnitude (0, 0, a.getNumSamples()), a.getMagnitude (1, 0, a.getNumSamples()));
+    if (peak > 0.0f) a.applyGain (juce::Decibels::decibelsToGain (-1.0f) / peak);
+    const int fo = (int) (rate * 0.25);
+    for (int c = 0; c < 2; ++c) a.applyGainRamp (c, a.getNumSamples() - fo, fo, 1.0f, 0.0f);
+    return a;
+}
+
+static void styleDemos (const juce::File& dir)
+{
+    std::printf ("\n== Style demos -> %s ==\n", dir.getFullPathName().toRawUTF8());
+    dir.createDirectory();
+    const double rate = 44100.0;
+    for (int st = 0; st < numStyles; ++st)
+    {
+        auto a = styleDemo (st, rate);
+        juce::String n = juce::String (st + 1).paddedLeft ('0', 2) + " - " + juce::String (styles[st].name).replace ("/", "-").replace ("  ", " ")
+                       + " (" + juce::String (juce::roundToInt (styles[st].bpm)) + " BPM).wav";
+        writeWav (dir.getChildFile (n), a, rate);
+        std::printf ("  %s  %.1f s\n", n.toRawUTF8(), a.getNumSamples() / rate);
+    }
+    auto chain = [&] (std::initializer_list<int> list, const juce::String& name)
+    {
+        juce::AudioBuffer<float> all (2, 0);
+        for (int st : list)
+        {
+            auto a = styleDemo (st, rate);
+            const int at = all.getNumSamples(), gap = (int) (rate * 1.0);
+            all.setSize (2, at + a.getNumSamples() + gap, true, true);
+            for (int c = 0; c < 2; ++c) { all.copyFrom (c, at, a, c, 0, a.getNumSamples()); all.clear (c, at + a.getNumSamples(), gap); }
+        }
+        writeWav (dir.getChildFile (name), all, rate);
+        std::printf ("  %s  %.1f s\n", name.toRawUTF8(), all.getNumSamples() / rate);
+    };
+    chain ({ 1, 5, 4 }, "00 - NEAR TWINS - House then Speed Garage then Hard House.wav");
+    chain ({ 2, 5, 6 }, "00 - NEAR TWINS 2 - UK Garage then Speed Garage then Bassline.wav");
 }
 
 // ── CPU ──────────────────────────────────────────────────────────────────────
@@ -708,7 +1027,9 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     if (argc < 2) { std::printf ("usage: AutoRollTest <outdir> [quick] | ui <outdir> | demos <outdir>\n"); return 2; }
     const juce::String mode (argv[1]);
-    const juce::File outDir (mode == "ui" || mode == "demos" ? juce::String (argc > 2 ? argv[2] : ".") : mode);
+    const bool sub = mode == "ui" || mode == "demos" || mode == "styles" || mode == "golden";
+    const juce::File outDir (sub ? juce::File::getCurrentWorkingDirectory().getChildFile (argc > 2 ? argv[2] : ".")
+                                 : juce::File::getCurrentWorkingDirectory().getChildFile (mode));
     outDir.createDirectory();
     const auto finderDir = outDir.getChildFile ("finder-test");
     finderDir.deleteRecursively();
@@ -729,12 +1050,21 @@ int main (int argc, char** argv)
         std::printf ("snare data peak %.3f kick %.3f\n", p->current (snare)->data.getMagnitude (0, 0, p->current (snare)->data.getNumSamples()), p->current (kick)->data.getMagnitude (0, 0, p->current (kick)->data.getNumSamples()));
         return 0;
     }
+    if (mode == "golden")
+    {
+        for (int st = 0; st < 5; ++st) std::printf ("style %d: 0x%016llxull\n", st, (unsigned long long) styleHash (st, true));
+        std::printf ("free tech house: 0x%016llxull\n", (unsigned long long) styleHash (0, false));
+        return 0;
+    }
+    if (mode == "styles") { styleDemos (outDir); return 0; }
     if (mode == "demos") { demos (outDir); return hztest::failures == 0 ? 0 : 1; }
 
     planTests();
+    planTests11();
     syncTests();
     clickTests();
     processorTests (outDir);
+    styleTests();
     demos (outDir);
     cpuTest();
     if (argc < 3 || juce::String (argv[2]) != "quick") snapshots (outDir);

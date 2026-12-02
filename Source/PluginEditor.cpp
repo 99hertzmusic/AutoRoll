@@ -235,6 +235,7 @@ FinderPanel::FinderPanel (AutoRollAudioProcessor& p) : proc (p)
     diskButton.setClickingTogglesState (false);
     diskButton.onClick = [this] { proc.library->setDiskScan (! proc.library->diskScan()); refresh(); };
     rescanButton.onClick = [this] { proc.library->rescan(); refresh(); };
+    proc.library->start();   // DRUM FINDER reads your folders only once the plugin window is open
     proc.library->addChangeListener (this);
     startTimerHz (4);
 }
@@ -341,7 +342,7 @@ void Timeline::paint (juce::Graphics& g)
     auto& proc = ed.proc;
     const auto& plan = proc.uiPlan();
     const double bpb = plan.s.beatsPerBar;
-    const double from = plan.s.kick == kickAround ? -2.0 * bpb : -1.0 * bpb, to = plan.len + 2.0 * bpb;
+    const double from = plan.s.kick == kickAround || plan.s.kick == kickThrough ? -2.0 * bpb : -1.0 * bpb, to = plan.len + 2.0 * bpb;
     const auto in = r.reduced (16.0f, 12.0f);
     const float top = in.getY() + 24.0f, bottom = in.getBottom() - 36.0f, hitsH = bottom - top;
     auto X = [&] (double rel) { return in.getX() + (float) ((rel - from) / (to - from)) * in.getWidth(); };
@@ -410,7 +411,9 @@ void Timeline::paint (juce::Graphics& g)
         const float x = X (e.ppq);
         const float db = juce::jlimit (-30.0f, 0.0f, juce::Decibels::gainToDecibels (e.gain, -30.0f));
         const float h = hitsH * (0.12f + 0.88f * (1.0f + db / 30.0f));
-        switch (e.slot)
+        // the roll itself is drawn the same whatever plays it (snare, clap or percussion); a KICK ROLL shows on the kick row
+        const int drawAs = (e.flags & evRoll) != 0 && (e.flags & evLayer) == 0 ? (int) snare : e.slot;
+        switch (drawAs)
         {
             case kick: if (x > in.getX() + 34.0f) { g.setColour (Pal::silkMid); g.fillEllipse (x - 2.5f, kickY - 2.5f, 5.0f, 5.0f); } break;
             case crash:
@@ -447,10 +450,14 @@ void Timeline::paint (juce::Graphics& g)
     g.setFont (Fonts::led (12.0f, 0.06f));
     g.setColour (Pal::silkMid);
     const char* rateNames[] = { "1/2", "1/4", "1/8", "1/16", "1/32", "1/64" };
-    auto rn = [&] (int div) { for (int i = 0, d = 2; i < 6; ++i, d *= 2) if (d == div) return rateNames[i]; return "?"; };
+    auto rn = [&] (int div, bool trip) { for (int i = 0, d = 2; i < 6; ++i, d *= 2) if (d == div) return juce::String (rateNames[i]) + (trip && div >= 8 ? "T" : ""); return juce::String ("?"); };
+    const int endDiv = juce::jmax (plan.s.startDiv, plan.s.endDiv);
     juce::String head = "ROLL " + juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " BAR  " : " BARS  ")
-                      + rn (plan.s.startDiv) + " > " + rn (plan.s.endDiv) + (plan.s.curveType == smooth ? "  SMOOTH  " : "  STEPS  ")
-                      + juce::String (plan.rollHits) + " HITS";
+                      + rn (plan.s.startDiv, plan.s.triplet == tripletAll) + " > " + rn (endDiv, plan.s.triplet != tripletOff)
+                      + (plan.s.curveType == smooth ? "  SMOOTH  " : "  STEPS  ")
+                      + juce::String (plan.rollHits) + " HITS"
+                      + (plan.s.voice == clap ? "  ON CLAP" : plan.s.voice == fill ? "  ON PERC" : "")
+                      + (plan.s.kickRoll ? "  + KICK ROLL" : "");
     if (! atBarMode) head = "MIDI NOTE STARTS THE ROLL  " + head.fromFirstOccurrenceOf ("ROLL ", false, false);
     g.drawText (head, juce::Rectangle<float> (in.getX(), in.getY() - 2.0f, in.getWidth() * 0.55f, 16.0f), juce::Justification::centredLeft);
     g.setFont (Fonts::led (10.5f, 0.06f));
@@ -481,7 +488,22 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
     for (auto* b : { &key, &modeKey, &prevKey, &nextKey, &similarKey }) addAndMakeVisible (b);
     addAndMakeVisible (level);
     key.setButtonText (slotNames[slot]);
-    modeKey.setVisible (slot == fill);
+    modeKey.setVisible (slot == fill || slot == snare || slot == kick);
+    static const char* const tips[] = {
+        "SNARE: the roll's main sound. Click to hear it.",
+        "CLAP: layer a clap on every roll hit (on / off).",
+        "CRASH: a crash on the drop (on / off).",
+        "KICK: what the kick does around the roll: out then back on the drop, a single hit, or keep going till the fill.",
+        "END FILL: what happens just before the drop: a gap (silence), flams, a tom run or a reverse snare.",
+    };
+    key.setTooltip (tips[slot]);
+    if (slot == snare) modeKey.setTooltip ("What plays the roll: the snare, the clap, or percussion (the FILL / TOM slot, e.g. congas)");
+    if (slot == kick)  modeKey.setTooltip ("KICK ROLL: the kick doubles the roll (up to 1/16 notes), like big room and hard dance builds");
+    if (slot == fill)  modeKey.setTooltip ("How long the end fill (or gap) is");
+    prevKey.setTooltip ("Previous sound");
+    nextKey.setTooltip ("Next sound (built-ins, then your DRUM FINDER sounds)");
+    similarKey.setTooltip ("Only sounds like this one, nearest first");
+    level.setTooltip ("Level");
     auto& p = ed.proc;
     auto lockedSounds = [this] { return ! ar::gate::sounds (ed.u()); };
     key.onClick = [this, &p]
@@ -494,8 +516,9 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
         if (slot == kick || slot == fill)
         {
             juce::PopupMenu m;
+            m.setLookAndFeel (&ed.getLookAndFeel());
             const int cur = (int) std::lround (p.param (slot == kick ? "kick" : "fill"));
-            for (int i = 0; i < (slot == kick ? 4 : 5); ++i) m.addItem (i + 1, slot == kick ? kickNames[i] : fillNames[i], true, i == cur);
+            for (int i = 0; i < (slot == kick ? (int) numKickModes : 5); ++i) m.addItem (i + 1, slot == kick ? kickNames[i] : fillNames[i], true, i == cur);
             m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&key), [this, &p] (int r)
             {
                 if (r > 0) p.setParam (slot == kick ? "kick" : "fill", (float) (r - 1));
@@ -506,8 +529,32 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
     };
     modeKey.onClick = [this, &p]
     {
+        if (slot == kick)
+        {
+            if (! ar::gate::extras (ed.u())) { ed.openPro ("THE KICK ROLL IS IN THE UPGRADE"); return; }
+            p.setParam ("kickRoll", p.param ("kickRoll") > 0.5f ? 0.0f : 1.0f);
+            ed.refreshAll();
+            return;
+        }
+        if (slot == snare)
+        {
+            if (! ar::gate::extras (ed.u())) { ed.openPro ("ROLLING ON THE CLAP OR PERCUSSION IS IN THE UPGRADE"); return; }
+            juce::PopupMenu m;
+            m.setLookAndFeel (&ed.getLookAndFeel());
+            const int cur = (int) std::lround (p.param ("voice"));
+            m.addItem (1, "Roll on the SNARE", true, cur == 0);
+            m.addItem (2, "Roll on the CLAP", true, cur == 1);
+            m.addItem (3, "Roll on PERCUSSION (the FILL / TOM sound)", true, cur == 2);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [this, &p] (int r)
+            {
+                if (r > 0) p.setParam ("voice", (float) (r - 1));
+                ed.refreshAll();
+            });
+            return;
+        }
         if (! ar::gate::extras (ed.u())) { ed.openPro ("END FILLS ARE IN THE UPGRADE"); return; }
         juce::PopupMenu m;
+        m.setLookAndFeel (&ed.getLookAndFeel());
         const int cur = (int) std::lround (p.param ("fillLength"));
         for (int i = 0; i < 4; ++i) m.addItem (i + 1, fillLenNames[i], true, i == cur);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [this, &p] (int r)
@@ -540,7 +587,7 @@ void SlotStrip::resized()
 {
     auto r = getLocalBounds().reduced (6, 6);
     auto top = r.removeFromTop (42);
-    if (slot == fill) { modeKey.setBounds (top.removeFromRight (78)); top.removeFromRight (6); }
+    if (slot == fill || slot == snare || slot == kick) { modeKey.setBounds (top.removeFromRight (slot == kick ? 58 : 78)); top.removeFromRight (6); }
     key.setBounds (top);
     r.removeFromTop (56);
     auto row = r.removeFromTop (38);
@@ -560,14 +607,17 @@ void SlotStrip::refresh()
     const bool ext = ar::gate::extras (u);
     juce::String text = slotNames[slot];
     bool on = true;
-    if (slot == clap)  on = p.param ("clap") > 0.5f;
+    const int voice = (int) std::lround (p.param ("voice"));
+    if (slot == clap)  on = p.param ("clap") > 0.5f || voice == 1;
     if (slot == crash) on = p.param ("crash") > 0.5f;
     if (slot == kick)  { const int k = (int) std::lround (p.param ("kick")); on = k != kickOff; text = "KICK  " + juce::String (kickNames[k]); }
-    if (slot == fill)  { const int f = (int) std::lround (p.param ("fill")); on = f != fillNone; text = "FILL  " + juce::String (fillNames[f]); }
+    if (slot == fill)  { const int f = (int) std::lround (p.param ("fill")); on = f != fillNone || voice == 2; text = "FILL  " + juce::String (fillNames[f]); }
     key.setButtonText (text);
     key.getProperties().set ("lampState", on && (slot == snare || ext));
     key.getProperties().set ("locked", slot != snare && ! ext);
-    modeKey.setButtonText (fillLenNames[juce::jlimit (0, 3, (int) std::lround (p.param ("fillLength")))]);
+    if (slot == fill)  modeKey.setButtonText (fillLenNames[juce::jlimit (0, 3, (int) std::lround (p.param ("fillLength")))]);
+    if (slot == snare) modeKey.setButtonText (juce::String ("ON ") + (voice == 1 ? "CLAP" : voice == 2 ? "PERC" : "SNARE"));
+    if (slot == kick)  { modeKey.setButtonText ("ROLL"); modeKey.getProperties().set ("lampState", p.param ("kickRoll") > 0.5f && ext); }
     modeKey.getProperties().set ("locked", ! ext);
     for (auto* b : { &prevKey, &nextKey }) b->getProperties().set ("locked", ! ar::gate::sounds (u));
     const auto bi = p.browseInfo (slot);
@@ -621,7 +671,7 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     laf = std::make_unique<HardwareLookAndFeel>();
     setLookAndFeel (laf.get());
     for (auto* b : { &stylePrev, &styleNext, &licenceButton, &finderButton, &atBarKey, &midiKey, &barMinus, &barPlus,
-                     &stepsKey, &smoothKey, &auditionKey })
+                     &stepsKey, &smoothKey, &auditionKey, &tripletKey })
         addAndMakeVisible (b);
     for (auto& k : lengthKeys) addAndMakeVisible (k);
     addAndMakeVisible (audioKey); addAndMakeVisible (midiOutKey);
@@ -633,9 +683,8 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     {
         int s = juce::jlimit (0, numStyles - 1, (int) std::lround (proc.param ("style")));
         s = (s + d + numStyles) % numStyles;
-        if (! ar::gate::style (s, u())) { openPro ("ALL 5 STYLES ARE IN THE UPGRADE"); return; }
-        proc.applyStyle (s);
-        refreshAll();
+        if (! ar::gate::style (s, u())) { openPro ("13 MORE STYLES ARE IN THE UPGRADE"); return; }
+        pickStyle (s);
     };
     stylePrev.onClick = [styleStep] { styleStep (-1); };
     styleNext.onClick = [styleStep] { styleStep (1); };
@@ -654,6 +703,39 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     smoothKey.onClick = [this] { proc.setParam ("curveType", 1.0f); refreshAll(); };
     for (int i = 0; i < 5; ++i) lengthKeys[(size_t) i].onClick = [this, i] { proc.setParam ("length", (float) i); refreshAll(); };
     auditionKey.onClick = [this] { proc.audition = ! proc.audition.load(); refreshAll(); };
+    tripletKey.onClick = [this]
+    {
+        if (! ar::gate::swing (u())) { openPro ("TRIPLETS ARE IN THE UPGRADE"); return; }
+        juce::PopupMenu m;
+        m.setLookAndFeel (&getLookAndFeel());
+        const int cur = (int) std::lround (proc.param ("triplet"));
+        m.addItem (1, "Off: straight 1/8, 1/16, 1/32", true, cur == 0);
+        m.addItem (2, "End: the last speed is a triplet (speed garage, breaks)", true, cur == 1);
+        m.addItem (3, "All: every speed from 1/8 up is a triplet", true, cur == 2);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tripletKey), [this] (int r)
+        {
+            if (r > 0) proc.setParam ("triplet", (float) (r - 1));
+            refreshAll();
+        });
+    };
+
+    // plain-English tooltips
+    stylePrev.setTooltip ("Previous style");
+    styleNext.setTooltip ("Next style");
+    licenceButton.setTooltip ("Upgrade, start the free trial or enter your key");
+    finderButton.setTooltip ("DRUM FINDER: pick the folders of your own drum sounds (shared with AutoDrums)");
+    atBarKey.setTooltip ("The drop is at a bar of your song. The roll ends right on it");
+    midiKey.setTooltip ("A MIDI note starts the roll; the drop is LENGTH bars later");
+    barMinus.setTooltip ("Drop one bar earlier");
+    barPlus.setTooltip ("Drop one bar later");
+    stepsKey.setTooltip ("STEPS: the roll jumps up in speed (1/4, then 1/8, then 1/16...)");
+    smoothKey.setTooltip ("SMOOTH: the roll speeds up gradually, like a trance build");
+    tripletKey.setTooltip ("TRIPLETS: swap the roll's speeds for triplets (1/16 becomes 1/16T) at the end or all the way");
+    auditionKey.setTooltip ("Loop the roll while your DAW is stopped");
+    audioKey.setTooltip ("Drag the roll into your DAW as audio (or click to save it)");
+    midiOutKey.setTooltip ("Drag the roll into your DAW as MIDI (or click to save it)");
+    const char* lenTips[] = { "1 bar", "2 bars", "4 bars", "8 bars", "16 bars" };
+    for (int i = 0; i < 5; ++i) lengthKeys[(size_t) i].setTooltip (juce::String ("Roll length: ") + lenTips[i] + " before the drop");
 
     auto noLock = [] { return false; };
     auto riseLock = [this] { return ! ar::gate::rise (u()); };
@@ -670,6 +752,17 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     configureKnob (widthKnob, "width", riseLock, "WIDTH IS IN THE UPGRADE");
     configureKnob (riserKnob, "riser", extLock, "THE RISER IS IN THE UPGRADE");
     configureKnob (outputKnob, "output", noLock, {});
+    startKnob.setTooltip ("How fast the roll starts (1/2 to 1/16 notes)");
+    endKnob.setTooltip ("How fast it ends, just before the drop (1/8 to 1/64 notes)");
+    curveKnob.setTooltip ("How the time is shared: low = even, high = more time slow and a rush at the end");
+    velKnob.setTooltip ("How quiet the first hit is; it rises to full level at the drop");
+    swingKnob.setTooltip ("Shuffle on the 1/8 and 1/16 parts of the roll (garage, bassline)");
+    pitchKnob.setTooltip ("How far the roll pitches up by the drop (semitones)");
+    filterKnob.setTooltip ("A low-cut that sweeps up, thinning the roll as it builds");
+    spaceKnob.setTooltip ("Reverb that grows towards the drop");
+    widthKnob.setTooltip ("Hits spread left and right more and more");
+    riserKnob.setTooltip ("A white-noise riser under the roll");
+    outputKnob.setTooltip ("Output level");
     startKnob.getProperties().set ("steps", 4);
     endKnob.getProperties().set ("steps", 4);
 
@@ -686,6 +779,14 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         };
     }
 
+    addChildComponent (browser);
+    browser.onPick = [this] (int st)
+    {
+        if (! ar::gate::style (st, u())) { openPro ("13 MORE STYLES ARE IN THE UPGRADE"); return; }
+        pickStyle (st);
+        showBrowser (false);
+    };
+    browser.onClose = [this] { showBrowser (false); };
     addChildComponent (proPanel);
     addChildComponent (finderPanel);
     proPanel.onLicenceChanged = [this] { refreshAll(); };
@@ -715,6 +816,28 @@ void AutoRollAudioProcessorEditor::configureKnob (LockSlider& s, const char* id,
     atts.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id, s));
 }
 
+void AutoRollAudioProcessorEditor::pickStyle (int st)
+{
+    proc.applyStyle (st);
+    refreshAll();
+}
+
+void AutoRollAudioProcessorEditor::showBrowser (bool show)
+{
+    browser.setVisible (show);
+    if (show) browser.toFront (false);
+    proPanel.toFront (false);   // the upgrade panel (if it opens) stays on top
+    repaint();
+}
+
+juce::String AutoRollAudioProcessorEditor::getTooltip()
+{
+    const auto pos = getMouseXYRelative();
+    if (styleArea.contains (pos)) return "Click to see every style, grouped by genre";
+    if (barArea.contains (pos)) return "The drop bar: scroll or use - / + to move it";
+    return {};
+}
+
 void AutoRollAudioProcessorEditor::selectSlot (int s)
 {
     proc.selectedSlot = juce::jlimit (0, numSlots - 1, s);
@@ -733,6 +856,10 @@ void AutoRollAudioProcessorEditor::updateKeys()
     const int len = (int) std::lround (proc.param ("length"));
     for (int i = 0; i < 5; ++i) lengthKeys[(size_t) i].setToggleState (i == len, juce::dontSendNotification);
     auditionKey.setToggleState (proc.audition.load(), juce::dontSendNotification);
+    const int trip = juce::jlimit (0, 2, (int) std::lround (proc.param ("triplet")));
+    tripletKey.setButtonText (juce::String ("TRIPLETS ") + tripletNames[trip]);
+    tripletKey.setToggleState (trip != tripletOff, juce::dontSendNotification);
+    tripletKey.getProperties().set ("locked", ! ar::gate::swing (u()));
     licenceButton.setButtonText (proc.licenceInfo.buttonText());
     licenceButton.getProperties().set ("lit", ! proc.licenceInfo.unlocked());
     for (auto* k : { &audioKey, &midiOutKey }) k->getProperties().set ("locked", ! ar::gate::drag (u()));
@@ -782,6 +909,7 @@ void AutoRollAudioProcessorEditor::resized()
     const int rollX = 346;
     stepsKey.setBounds (rollX, ctlY + 14, 100, 42);
     smoothKey.setBounds (rollX + 106, ctlY + 14, 100, 42);
+    tripletKey.setBounds (rollX + 222, ctlY + 14, 168, 42);
     LockSlider* roll[] = { &startKnob, &endKnob, &curveKnob, &velKnob, &swingKnob };
     for (int i = 0; i < 5; ++i) roll[i]->setBounds (rollX + i * 78, ctlY + 92, 76, 96);
 
@@ -803,6 +931,7 @@ void AutoRollAudioProcessorEditor::resized()
     outputKnob.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
     outputKnob.setPopupDisplayEnabled (true, true, this);
 
+    browser.setBounds (padX - 6, 104, W - 2 * padX + 12, 212);   // over the timeline
     proPanel.setBounds (getLocalBounds());
     finderPanel.setBounds (getLocalBounds());
     renderBackground();
@@ -930,24 +1059,102 @@ void AutoRollAudioProcessorEditor::paint (juce::Graphics& g)
     g.drawFittedText (foot, juce::Rectangle<int> (padX + 166, bottomY + 4, W - 2 * padX - 166 - 336, 38), juce::Justification::centredLeft, 2, 0.8f);
 }
 
-void AutoRollAudioProcessorEditor::styleMenu()
+// ── Style browser ────────────────────────────────────────────────────────────
+juce::Rectangle<float> StyleBrowser::itemRect (int style) const
 {
-    juce::PopupMenu m;
-    const int cur = (int) std::lround (proc.param ("style"));
-    for (int i = 0; i < numStyles; ++i)
-        m.addItem (i + 1, juce::String (styles[i].name) + (ar::gate::style (i, u()) ? "" : "  (UPGRADE)"), true, i == cur);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (styleArea)), [this] (int r)
+    const float pad = 16.0f, gap = 10.0f, top = 58.0f, rowH = 34.0f;
+    const float colW = ((float) getWidth() - 2 * pad - gap * (numGroups - 1)) / numGroups;
+    const int c = styles[style].group;
+    int row = 0;
+    for (int s = 0; s < style; ++s) if (styles[s].group == c) ++row;
+    return { pad + c * (colW + gap), top + row * (rowH + 3.0f), colW, rowH };
+}
+
+int StyleBrowser::itemAt (juce::Point<float> p) const
+{
+    if (closeRect().contains (p)) return -1;
+    for (int s = 0; s < numStyles; ++s) if (itemRect (s).contains (p)) return s;
+    return -2;
+}
+
+void StyleBrowser::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat();
+    g.setColour (juce::Colours::black.withAlpha (0.55f));
+    g.fillRoundedRectangle (r.translated (0, 4.0f), 6.0f);
+    drawScreen (g, r);
+    g.setColour (Pal::accent.withAlpha (0.4f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 5.0f, 1.0f);
+    const bool u = ed.u();
+    const int cur = juce::jlimit (0, numStyles - 1, (int) std::lround (ed.proc.param ("style")));
+    g.setFont (Fonts::led (13.0f, 0.14f));
+    glowText (g, "PICK A STYLE", { 16.0f, 12.0f, 300.0f, 18.0f }, juce::Justification::centredLeft, Pal::accent);
+    if (! u)
     {
-        if (r <= 0) return;
-        if (! ar::gate::style (r - 1, u())) { openPro ("ALL 5 STYLES ARE IN THE UPGRADE"); return; }
-        proc.applyStyle (r - 1);
-        refreshAll();
-    });
+        g.setFont (Fonts::silkMed (12.0f, 0.06f));
+        g.setColour (Pal::silkLo);
+        g.drawText ("Free: TECH HOUSE. The other 13 are in the upgrade.", juce::Rectangle<float> (150.0f, 12.0f, 400.0f, 18.0f), juce::Justification::centredLeft);
+    }
+    {
+        const auto cr = closeRect();
+        const bool hot = hover == -1;
+        g.setColour (Pal::accent.withAlpha (hot ? 0.16f : 0.06f));
+        g.fillRoundedRectangle (cr, cr.getHeight() * 0.5f);
+        g.setColour (Pal::accent.withAlpha (hot ? 0.8f : 0.35f));
+        g.drawRoundedRectangle (cr.reduced (0.5f), cr.getHeight() * 0.5f, 1.0f);
+        g.setFont (Fonts::silkBold (12.0f, 0.2f));
+        g.setColour (hot ? Pal::accent : Pal::silkMid);
+        g.drawText ("CLOSE", cr, juce::Justification::centred);
+    }
+    for (int c = 0; c < numGroups; ++c)
+    {
+        int first = 0;
+        while (first < numStyles && styles[first].group != c) ++first;
+        if (first >= numStyles) continue;
+        const auto ir = itemRect (first);
+        g.setFont (Fonts::silkBold (13.0f, 0.22f));
+        g.setColour (Pal::silkMid);
+        g.drawText (groupNames[c], juce::Rectangle<float> (ir.getX() + 2.0f, 38.0f, ir.getWidth(), 16.0f), juce::Justification::centredLeft);
+    }
+    for (int s = 0; s < numStyles; ++s)
+    {
+        const auto ir = itemRect (s);
+        const bool on = s == cur, hot = s == hover, locked = ! ar::gate::style (s, u);
+        g.setColour (Pal::accent.withAlpha (on ? 0.22f : (hot ? 0.12f : 0.05f)));
+        g.fillRoundedRectangle (ir, 4.0f);
+        g.setColour (Pal::accent.withAlpha (on ? 0.9f : (hot ? 0.6f : 0.18f)));
+        g.drawRoundedRectangle (ir.reduced (0.5f), 4.0f, 1.0f);
+        auto t = ir.reduced (10.0f, 3.0f);
+        const auto col = locked ? Pal::silkLo : (on || hot ? Pal::accent : Pal::accent.withAlpha (0.85f));
+        g.setFont (Fonts::led (13.5f, 0.06f));
+        const auto nameRow = t.removeFromTop (t.getHeight() * 0.55f);
+        glowText (g, styles[s].name, nameRow, juce::Justification::bottomLeft, col);
+        if (locked) padlock (g, { nameRow.getRight() - 10.0f, nameRow.getY() + 3.0f, 9.0f, 11.0f }, Pal::silkLo);
+        g.setFont (Fonts::led (9.5f, 0.08f));
+        g.setColour ((locked ? Pal::silkLo : Pal::accent).withAlpha (0.6f));
+        g.drawText (styles[s].note + juce::String ("  ") + juce::String (juce::roundToInt (styles[s].bpm)), t, juce::Justification::centredLeft, false);
+    }
+}
+
+void StyleBrowser::mouseMove (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h != hover) { hover = h; repaint(); }
+    setMouseCursor (h >= -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    setTooltip (h >= 0 ? juce::String (styles[h].line) + " (" + juce::String (juce::roundToInt (styles[h].bpm)) + " BPM)" : juce::String());
+}
+
+void StyleBrowser::mouseDown (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h == -1) { if (onClose) onClose(); return; }
+    if (h >= 0 && onPick) onPick (h);
 }
 
 void AutoRollAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
-    if (styleArea.contains (e.getPosition())) styleMenu();
+    if (styleArea.contains (e.getPosition())) showBrowser (! browser.isVisible());
+    else if (browser.isVisible()) showBrowser (false);
     grabKeyboardFocus();
 }
 

@@ -6,7 +6,9 @@ AutoRoll is an audio plugin (AU instrument + VST3 on macOS) built with [JUCE](ht
 
 Copyright (c) 2026 99 Hertz Limited
 
-## Status (1.0.0, local only)
+## Status (1.1.0, local only)
+
+- 1.1 (2 Dec 2026): 14 styles (9 new: speed garage, bassline, hard dance, techno, jungle / DnB, breaks, afro house, deep / minimal, big room), measured from build/roll loops (see `~/Desktop/TO CHECK/91 - AutoRoll styles/README.md`). New: TRIPLETS (off / end / all), the roll on SNARE / CLAP / PERC, KICK ROLL, kick IN TILL FILL, a style browser (click the STYLE screen), tooltips. The original 5 styles render bit-identically to 1.0 (golden-hash test); styles are append-only.
 
 - Licence id `autoroll`. **It is NOT yet in the server's `LICENCE_PRODUCTS` allowlist.** Add it (and a product row, the plugin_licence_map entry and the sales page `/autoroll`) before launch, or trials and activations will fail.
 - AU `aumu ARol Hz99`, bundle id `com.99hertz.autoroll`, accent acid chartreuse `#D4F23C`.
@@ -21,13 +23,13 @@ Third-party parts:
 - **JUCE** 8.0.13, used under its AGPLv3 open-source licence. Not included in this repo; CMake downloads it at build time (locally `./JUCE` is a symlink).
 - **TweetNaCl** (`Source/Licence/tweetnacl.c`, `tweetnacl.h`), public domain.
 - **Barlow Condensed** and **Share Tech Mono** fonts (`Resources/Fonts/`), SIL Open Font License 1.1.
-- Built-in sounds (`Resources/Sounds/`): 99Hertz's own one-shots only (UK Deep Minimal Tech House Sample Pack, House Drums Volume 1, Tech House Pack). No third-party audio.
+- Built-in sounds (`Resources/Sounds/`): 99Hertz's own one-shots only (UK Deep Minimal Tech House Sample Pack, House Drums Volume 1, Tech House Pack, Video Game Jungle Drum Kit; the Hard clap is from the Hard Groove & Rave Drums draft, layered from Sam's own claps). No third-party audio.
 
 ## Where things are
 
 - `Source/Features.h`: the free / upgrade split (one table) and the licence id.
 - `Source/RollPlan.h`: the roll maths: rate curves (STEPS / SMOOTH), velocity, pitch, filter, space, width, fills, gap, the drop. Pure, unit-tested.
-- `Source/Styles.h`: the 5 styles (what each one sets).
+- `Source/Styles.h`: the 14 styles (what each one sets, its sounds, browser group and note). Append only.
 - `Source/RollEngine.h/.cpp`: plays the plan against the host timeline, sample-accurately; cycle loops, jumps, voices, high-pass sweep, reverb, riser, gap.
 - `Source/Finder/`: DRUM FINDER, a **byte-identical copy of AutoDrums 2.0's module** (keep it that way so it can become a shared module). It uses the same index and folders as AutoDrums: `~/Library/Application Support/99Hertz/AutoDrums/` (`index.bin`, `settings.xml`), so a scan in either plugin works in both. AutoRoll's `Features.h` maps `ad::gate` onto its own gate.
 - `Source/Licence/`: the shared 99Hertz licence code (byte-identical to the other plugins).
@@ -49,7 +51,7 @@ codesign --force --deep --options runtime --timestamp -s FA8125446E6A62E807E910B
 codesign --verify --strict <bundle>
 ```
 
-Installer: `~/tools/99hertz-toolkit/release-mac.sh AutoRoll com.99hertz.autoroll 1.0.0 build-release/AutoRoll_artefacts/Release dist/AutoRoll-1.0.0-macos.pkg`
+Installer: `~/tools/99hertz-toolkit/release-mac.sh AutoRoll com.99hertz.autoroll 1.1.0 build-release/AutoRoll_artefacts/Release dist/AutoRoll-1.1.0-macos.pkg`
 
 Tests:
 
@@ -57,6 +59,7 @@ Tests:
 cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Release -DAUTOROLL_BUILD_TEST=ON -DCMAKE_OSX_ARCHITECTURES=arm64
 cmake --build build-test --target AutoRollTest
 build-test/AutoRollTest_artefacts/Release/AutoRollTest <out-dir> [quick]
+build-test/AutoRollTest_artefacts/Release/AutoRollTest styles <out-dir>   # every style as a WAV (8-bar build + drop)
 ```
 
 The tests use a scratch DRUM FINDER index (`AUTODRUMS_DATA_DIR`), never the real one. The shared licence tests (`Test/LicenceTests.h`) run only when the `HZ_KEY_*` test keys and `HZ_TEST_SERVER` are in the environment.

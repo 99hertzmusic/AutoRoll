@@ -6,22 +6,32 @@ using namespace roll;
 namespace
 {
 struct Builtin { const char* res; const char* name; };
-// Built-in sounds: Sam's own kits only (UK Deep Minimal Tech House Sample Pack, House Drums Vol 1, Tech House Pack).
+// Built-in sounds: Sam's own kits only (UK Deep Minimal Tech House Sample Pack, House Drums Vol 1, Tech House Pack,
+// 1.1: Video Game Jungle Drum Kit, Hard Groove & Rave Drums draft = Sam's own claps layered). APPEND ONLY: sessions
+// save the index.
 const std::vector<std::vector<Builtin>>& builtinTable()
 {
     static const std::vector<std::vector<Builtin>> t {
         { { "snare_1_garagey_wav", "Garagey" }, { "snare_2_bright_wav", "Bright" }, { "snare_3_house_wav", "House" },
-          { "snare_4_propa_wav", "Propa" }, { "snare_5_tight_wav", "Tight" } },
-        { { "clap_1_classic_wav", "Classic" }, { "clap_2_snappy_wav", "Snappy" }, { "clap_3_wide_wav", "Wide" } },
+          { "snare_4_propa_wav", "Propa" }, { "snare_5_tight_wav", "Tight" },
+          { "snare_6_break_wav", "Break" }, { "snare_7_rim_wav", "Rim" }, { "snare_8_crunch_wav", "Crunch" } },
+        { { "clap_1_classic_wav", "Classic" }, { "clap_2_snappy_wav", "Snappy" }, { "clap_3_wide_wav", "Wide" },
+          { "clap_4_hard_wav", "Hard" } },
         { { "crash_1_long_wav", "Long" }, { "crash_2_warehouse_wav", "Warehouse" }, { "crash_3_wide_wav", "Wide" } },
         { { "kick_1_deep_wav", "Deep" }, { "kick_2_909_wav", "Punch" }, { "kick_3_house_wav", "House" } },
-        { { "tom_1_low_wav", "Low Tom" }, { "tom_2_mid_wav", "Mid Tom" }, { "tom_3_hollow_wav", "Hollow Tom" } },
+        { { "tom_1_low_wav", "Low Tom" }, { "tom_2_mid_wav", "Mid Tom" }, { "tom_3_hollow_wav", "Hollow Tom" },
+          { "tom_4_conga_wav", "Conga" } },
     };
     return t;
 }
 
 const char* const upgradeParamIds[] = { "style", "swing", "pitch", "filter", "space", "width", "riser", "clap", "crash", "kick",
-                                        "fill", "fillLength", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
+                                        "fill", "fillLength", "clapLevel", "crashLevel", "kickLevel", "fillLevel",
+                                        "triplet", "voice", "kickRoll" };
+
+// The VOICE parameter's choices (index) <-> the slot that plays the roll
+int voiceSlot (int choice) { return choice == 1 ? clap : choice == 2 ? fill : snare; }
+int voiceChoice (int slot) { return slot == clap ? 1 : slot == fill ? 2 : 0; }
 }
 
 // ── Parameters ───────────────────────────────────────────────────────────────
@@ -55,7 +65,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     flt ("riser", "Riser", 0.0f, 100.0f, d.riser * 100.0f, "%", 1.0f);
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "clap", 1 }, "Clap layer", d.clap));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "crash", 1 }, "Crash", d.crash));
-    choice ("kick", "Kick", { "Off", "Drop hit", "After drop", "Out + back" }, d.kick);
+    choice ("kick", "Kick", { "Off", "Drop hit", "After drop", "Out + back", "In till fill" }, d.kick);
     choice ("fill", "End fill", { "None", "Flam", "Tom run", "Reverse", "Gap" }, d.fill);
     choice ("fillLength", "Fill length", { "1/2 beat", "1 beat", "2 beats", "1 bar" }, d.fillLen);
     flt ("snareLevel", "Snare level", -24.0f, 6.0f, 0.0f, "dB", 0.1f);
@@ -64,6 +74,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     flt ("kickLevel", "Kick level", -24.0f, 6.0f, 0.0f, "dB", 0.1f);
     flt ("fillLevel", "Fill level", -24.0f, 6.0f, -2.0f, "dB", 0.1f);
     flt ("output", "Output", -24.0f, 6.0f, -3.0f, "dB", 0.1f);
+    // 1.1 (added at the end: old sessions load with these at their defaults = the 1.0 sound)
+    choice ("triplet", "Triplets", { "Off", "End", "All" }, d.triplet);
+    choice ("voice", "Roll voice", { "Snare", "Clap", "Percussion" }, voiceChoice (d.voice));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "kickRoll", 1 }, "Kick roll", d.kickRoll));
     return l;
 }
 
@@ -146,6 +160,14 @@ void AutoRollAudioProcessor::applyStyle (int i)
     setParam ("kick", (float) s.kick);
     setParam ("fill", (float) s.fill);
     setParam ("fillLength", (float) s.fillLen);
+    setParam ("triplet", (float) s.triplet);
+    setParam ("voice", (float) voiceChoice (s.voice));
+    setParam ("kickRoll", s.kickRoll ? 1.0f : 0.0f);
+    // the style's built-in sounds, but only over a built-in: a sound of your own stays put
+    const int snd[] = { s.snareSnd, s.clapSnd, -1, -1, s.fillSnd };
+    for (int slot = 0; slot < numSlots; ++slot)
+        if (snd[slot] >= 0 && sources[(size_t) slot].path.isEmpty() && sources[(size_t) slot].builtin != snd[slot])
+            loadBuiltin (slot, snd[slot]);
 }
 
 EngineSettings AutoRollAudioProcessor::rawSettings() const
@@ -172,6 +194,9 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     p.kick = ci ("kick");
     p.fill = ci ("fill");
     p.fillLen = ci ("fillLength");
+    p.triplet = juce::jlimit (0, 2, ci ("triplet"));
+    p.voice = voiceSlot (ci ("voice"));
+    p.kickRoll = param ("kickRoll") > 0.5f;
     p.bpm = lastBpm.load();
     p.beatsPerBar = lastBpb.load();
     const char* lv[] = { "snareLevel", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
@@ -184,11 +209,12 @@ EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
 {
     auto e = rawSettings();
     auto& p = e.plan;
-    if (! ar::gate::swing (u)) p.swing = 0.5f;
+    if (! ar::gate::swing (u)) { p.swing = 0.5f; p.triplet = tripletOff; }
     if (! ar::gate::rise (u)) { p.pitch = 0.0f; p.filter = 0.0f; p.space = 0.0f; p.width = 0.0f; }
     if (! ar::gate::extras (u))
     {
         p.clap = false; p.crash = false; p.kick = kickOff; p.fill = fillNone; p.riser = 0.0f;
+        p.voice = snare; p.kickRoll = false;
     }
     return e;
 }
@@ -313,6 +339,7 @@ std::vector<juce::String> AutoRollAudioProcessor::finderList (int slot) const
     std::vector<juce::String> out;
     const bool u = unlocked.load();
     if (! ar::gate::drumFinder (u)) return out;
+    library->start();
     auto snap = library->snapshot();
     auto add = [&] (int cat) { for (int i : library->list (*snap, cat, u, {}, df::DrumLibrary::all)) out.push_back (snap->entries[(size_t) i].path); };
     add (slotCategory (slot));
@@ -385,6 +412,7 @@ bool AutoRollAudioProcessor::similar (int slot)
     if (b.similar) { b.similar = false; b.paths.clear(); return true; }
     auto cur = chosen[(size_t) slot];
     if (cur == nullptr || ! cur->feat.valid) return true;
+    library->start();
     auto snap = library->snapshot();
     // DRUM FINDER's own SIMILAR search (works for built-in sounds too), excluding the sound itself
     const int self = cur->path.isNotEmpty() ? snap->find (cur->path) : -1;
@@ -507,10 +535,12 @@ juce::String AutoRollAudioProcessor::exportName() const
 {
     const auto s = rawSettings();
     const int st = juce::jlimit (0, numStyles - 1, (int) std::lround (param ("style")));
-    juce::String style = juce::String (styles[st].name).toLowerCase();
-    style = style.substring (0, 1).toUpperCase() + style.substring (1);
-    style = style.replace ("Uk garage", "UK Garage").replace ("Tech house", "Tech House").replace ("Trance build", "Trance Build")
-                 .replace ("Hard house", "Hard House");
+    // "TECH HOUSE" -> "Tech House", "JUNGLE / DNB" -> "Jungle - DnB" (file-name safe)
+    juce::StringArray words;
+    words.addTokens (juce::String (styles[st].name).replace ("/", "-"), " ", {});
+    words.removeEmptyStrings();
+    for (auto& w : words) w = w.substring (0, 1) + w.substring (1).toLowerCase();
+    juce::String style = words.joinIntoString (" ").replace ("Uk", "UK").replace ("Dnb", "DnB");
     return "AutoRoll " + style + " " + juce::String (s.plan.lengthBars) + (s.plan.lengthBars == 1 ? " bar " : " bars ")
          + juce::String (juce::roundToInt (lastBpm.load())) + " bpm";
 }

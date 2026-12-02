@@ -4,7 +4,8 @@
 // check it directly (Test/Main.cpp, "plan").
 //
 // Timeline (relative quarter notes, 0 = roll start, len = LENGTH bars = the DROP):
-//   [-4 bars, 0)   kick 4/4 (KICK AROUND only: the kick is in, then drops out for the roll)
+//   [-4 bars, 0)   kick 4/4 (OUT + BACK and IN TILL FILL: the kick is in, then drops out for the roll)
+//   [0, fill)      IN TILL FILL only: the kick keeps going through the roll and drops out for the fill (or last bar)
 //   [0, len)       the roll: snare repeats that speed up, velocity ramp, pitch / filter / space / width rising
 //   [len-fill,len) the END FILL replaces the roll: FLAM, TOMS, REVERSE snare or a GAP (silence)
 //   len            the drop: CRASH, kick back in (DROP = one hit, AFTER / AROUND = 4 bars of 4/4)
@@ -17,7 +18,8 @@ namespace roll
 {
 enum Slot : int { snare = 0, clap, crash, kick, fill, numSlots };
 enum CurveType : int { steps = 0, smooth };
-enum KickMode : int { kickOff = 0, kickDrop, kickAfter, kickAround };
+enum KickMode : int { kickOff = 0, kickDrop, kickAfter, kickAround, kickThrough, numKickModes };
+enum Triplets : int { tripletOff = 0, tripletEnd, tripletAll };   // the last rate step only, or every step from 1/8 up
 enum FillType : int { fillNone = 0, fillFlam, fillToms, fillReverse, fillGap };
 
 inline constexpr int lengthChoices[] = { 1, 2, 4, 8, 16 };          // bars
@@ -45,6 +47,9 @@ struct Settings
     int fill = fillNone;
     int fillLen = 1;           // index into fillBeats
     float riser = 0.0f;        // 0..1 noise riser level
+    int triplet = tripletOff;  // 1.1: 1/8 -> 1/8T, 1/16 -> 1/16T, 1/32 -> 1/32T (speed garage / jungle shuffle)
+    int voice = snare;         // 1.1: the slot that plays the roll itself: snare, clap or fill (toms / percussion)
+    bool kickRoll = false;     // 1.1: the kick doubles the roll (up to 1/16 notes): big room / hard dance
     double beatsPerBar = 4.0;  // quarter notes per bar (4/4 = 4, 3/4 = 3, 6/8 = 3)
     double bpm = 126.0;        // only for things set in milliseconds (flam spacing) and level compensation
 
@@ -53,7 +58,8 @@ struct Settings
         return lengthBars == o.lengthBars && curveType == o.curveType && startDiv == o.startDiv && endDiv == o.endDiv
             && curve == o.curve && velStartDb == o.velStartDb && swing == o.swing && pitch == o.pitch && filter == o.filter
             && space == o.space && width == o.width && clap == o.clap && crash == o.crash && kick == o.kick && fill == o.fill
-            && fillLen == o.fillLen && riser == o.riser && beatsPerBar == o.beatsPerBar && std::abs (bpm - o.bpm) < 0.25;
+            && fillLen == o.fillLen && riser == o.riser && triplet == o.triplet && voice == o.voice && kickRoll == o.kickRoll
+            && beatsPerBar == o.beatsPerBar && std::abs (bpm - o.bpm) < 0.25;
     }
     bool operator!= (const Settings& o) const { return ! (*this == o); }
 };
@@ -107,15 +113,21 @@ inline double fillLengthBeats (const Settings& s)
 
 inline float dbToGain (float db) { return std::pow (10.0f, db / 20.0f); }
 
+// TRIPLETS: a rate (hits per whole note) from 1/8 up becomes its triplet (8 -> 12, 16 -> 24, 32 -> 48, 64 -> 96).
+inline int tripletRate (int r) { return r >= 8 ? r * 3 / 2 : r; }
+inline int rollVoice (const Settings& s) { return s.voice == clap || s.voice == fill ? s.voice : (int) snare; }
+
 // The roll's snare hit times, before fills / layers. Appends to out (relative ppq, ascending, all in [0, len)).
 inline void rollTimes (const Settings& s, double len, std::vector<double>& out)
 {
-    const int r0 = std::max (1, s.startDiv);
-    const int r1 = std::max (r0, s.endDiv);
+    int r0 = std::max (1, s.startDiv);
+    int r1 = std::max (r0, s.endDiv);
     if (s.curveType == smooth)
     {
         // Accelerando: hits per quarter note rise from r0/4 to r1/4 along rate(x) = r0 * (r1/r0)^(x^k).
         // k < 1 speeds up early, k > 1 holds back and rushes at the end. Hits land where the phase crosses an integer.
+        if (s.triplet == tripletAll) r0 = tripletRate (r0);
+        if (s.triplet != tripletOff) r1 = std::max (r0, tripletRate (r1));
         const double k = std::pow (2.0, ((double) s.curve - 0.5) * 2.0);
         const double rho = (double) r1 / (double) r0;
         const int n = 24000;
@@ -143,6 +155,8 @@ inline void rollTimes (const Settings& s, double len, std::vector<double>& out)
     int rates[12] {}; int ns = 0;   // fixed arrays: this runs on the audio thread when a setting changes
     for (int r = r0; r <= r1 && ns < 11; r *= 2) rates[ns++] = r;
     if (rates[ns - 1] != r1) rates[ns++] = r1;
+    if (s.triplet == tripletAll) for (int k = 0; k < ns; ++k) rates[k] = tripletRate (rates[k]);
+    else if (s.triplet == tripletEnd) rates[ns - 1] = tripletRate (rates[ns - 1]);
     const double q = std::pow (0.25, (double) s.curve);
     double w[12] {};
     for (int k = 0; k < ns; ++k) w[k] = std::pow (q, (double) std::min (k, std::max (0, ns - 2)));
@@ -191,6 +205,8 @@ inline void build (const Settings& in, Plan& p)
     };
 
     // ── The roll ──
+    const int voice = rollVoice (s);
+    double lastKickRoll = -1.0e9;
     for (size_t i = 0; i < times.size(); ++i)
     {
         const double t = times[i];
@@ -201,13 +217,23 @@ inline void build (const Settings& in, Plan& p)
         const float comp = (float) std::clamp (std::pow (gapSec / 0.12, 0.25), 0.7, 1.0);
         const double x = t / p.len;
         Event e;
-        e.ppq = t; e.slot = snare; e.flags = evRoll;
+        e.ppq = t; e.slot = voice; e.flags = evRoll;
         e.gain = rampGain (t) * comp;
         e.semis = (float) (s.pitch * std::pow (x, 2.0));
+        if (voice == fill && (p.rollHits & 1)) e.semis -= 5.0f;   // percussion rolls: high / low (conga slap and tone)
         e.pan = (float) ((p.rollHits & 1) ? 1.0 : -1.0) * (float) (s.width * x);
         push (e);
         ++p.rollHits;
-        if (s.clap)
+        if (s.kickRoll && t - lastKickRoll >= 0.25 - 1.0e-9)
+        {
+            // the kick doubles the roll, but never faster than 1/16 notes (it would smear into a drone)
+            Event k; k.ppq = t; k.slot = kick; k.flags = evRoll | evLayer;
+            k.gain = rampGain (t) * 0.9f;
+            k.semis = (float) (0.5 * s.pitch * std::pow (x, 2.0));
+            push (k);
+            lastKickRoll = t;
+        }
+        if (s.clap && voice == snare)
         {
             Event c = e; c.slot = clap; c.flags = evRoll | evLayer;
             if (gapSec < 0.07) c.gain *= 0.7f;
@@ -264,10 +290,14 @@ inline void build (const Settings& in, Plan& p)
     if (s.crash) { Event e; e.ppq = p.len; e.slot = crash; e.gain = 1.0f; push (e); }
     const double bar = s.beatsPerBar;
     if (s.kick == kickDrop) { Event e; e.ppq = p.len; e.slot = kick; push (e); }
-    if (s.kick == kickAfter || s.kick == kickAround)
+    if (s.kick == kickAfter || s.kick == kickAround || s.kick == kickThrough)
         for (int b = 0; b < (int) std::round (4 * bar); ++b) { Event e; e.ppq = p.len + b; e.slot = kick; push (e); }
-    if (s.kick == kickAround)
-        for (int b = (int) std::round (-4 * bar); b < 0; ++b) { Event e; e.ppq = b; e.slot = kick; e.gain = 1.0f; push (e); }
+    if (s.kick == kickAround || s.kick == kickThrough)
+    {
+        // IN TILL FILL: the kick runs through the roll and stops for the fill (no fill: for the last bar)
+        const double stop = s.kick == kickAround ? 0.0 : (fillQ > 0.0 ? p.fillStart : std::max (0.0, p.len - bar));
+        for (int b = (int) std::round (-4 * bar); b < stop - 1.0e-9; ++b) { Event e; e.ppq = b; e.slot = kick; e.gain = 1.0f; push (e); }
+    }
 
     // insertion sort: the events are nearly sorted already, and std::stable_sort may allocate
     for (size_t i = 1; i < p.events.size(); ++i)
@@ -277,8 +307,9 @@ inline void build (const Settings& in, Plan& p)
         while (j > 0 && p.events[j - 1].ppq > e.ppq) { p.events[j] = p.events[j - 1]; --j; }
         p.events[j] = e;
     }
-    p.first = s.kick == kickAround ? -4 * bar : 0.0;
-    p.last = p.len + (s.kick == kickAfter || s.kick == kickAround ? 4 * bar : 2 * bar);
+    const bool leadIn = s.kick == kickAround || s.kick == kickThrough;
+    p.first = leadIn ? -4 * bar : 0.0;
+    p.last = p.len + (s.kick == kickAfter || leadIn ? 4 * bar : 2 * bar);
 }
 
 // Index of the first event at or after rel (binary search).

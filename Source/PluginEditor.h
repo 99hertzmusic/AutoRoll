@@ -64,6 +64,26 @@ private:
     AutoRollAudioProcessorEditor& ed;
 };
 
+// 1.1: every style on one screen, in columns by genre group (HOUSE / GARAGE / HARD + TECHNO / BIG BUILDS / BREAKS),
+// each with its one-line note. Click the STYLE screen to open it, click a style to use it.
+class StyleBrowser : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit StyleBrowser (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover = -2; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    std::function<void (int style)> onPick;
+    std::function<void()> onClose;
+    juce::Rectangle<float> itemRect (int style) const;
+    juce::Rectangle<float> closeRect() const { return { (float) getWidth() - 106.0f, 10.0f, 90.0f, 22.0f }; }
+    int itemAt (juce::Point<float>) const;   // style, -1 close, -2 nothing
+private:
+    AutoRollAudioProcessorEditor& ed;
+    int hover = -2;
+};
+
 // A dial that opens the upgrade panel instead of turning while it's locked.
 class LockSlider : public juce::Slider
 {
@@ -100,7 +120,7 @@ public:
     bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
     void filesDropped (const juce::StringArray& files, int, int) override;
     void refresh();
-    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" };
+    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" };   // modeKey: snare = VOICE, kick = ROLL, fill = length
     LockSlider level;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt;
     const int slot;
@@ -108,7 +128,8 @@ private:
     AutoRollAudioProcessorEditor& ed;
 };
 
-class AutoRollAudioProcessorEditor final : public juce::AudioProcessorEditor, public juce::DragAndDropContainer, private juce::Timer
+class AutoRollAudioProcessorEditor final : public juce::AudioProcessorEditor, public juce::DragAndDropContainer, public juce::TooltipClient,
+                                           private juce::Timer
 {
 public:
     explicit AutoRollAudioProcessorEditor (AutoRollAudioProcessor&);
@@ -117,10 +138,13 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress&) override;
+    juce::String getTooltip() override;   // the painted STYLE / DROP BAR screens
     void mouseDown (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
     void openPro (const juce::String& reason) { proPanel.show (reason); }
+    void showBrowser (bool show);
+    bool browserOpen() const { return browser.isVisible(); }
     void selectSlot (int s);
     void refreshAll();
     bool u() const { return proc.unlocked.load(); }
@@ -132,13 +156,13 @@ private:
     void timerCallback() override;
     void renderBackground();
     void configureKnob (LockSlider& s, const char* id, std::function<bool()> locked, const juce::String& why);
-    void styleMenu();
+    void pickStyle (int style);
     void updateKeys();
 
     std::unique_ptr<HardwareLookAndFeel> laf;
     juce::TextButton stylePrev { "<" }, styleNext { ">" }, licenceButton, finderButton { "DRUM FINDER" },
                      atBarKey { "DROP AT BAR" }, midiKey { "MIDI NOTE" }, barMinus { "-" }, barPlus { "+" },
-                     stepsKey { "STEPS" }, smoothKey { "SMOOTH" }, auditionKey { "AUDITION" };
+                     stepsKey { "STEPS" }, smoothKey { "SMOOTH" }, auditionKey { "AUDITION" }, tripletKey { "TRIPLETS" };
     std::array<juce::TextButton, 5> lengthKeys { juce::TextButton ("1"), juce::TextButton ("2"), juce::TextButton ("4"),
                                                  juce::TextButton ("8"), juce::TextButton ("16") };
     DragKey audioKey { "AUDIO" }, midiOutKey { "MIDI" };
@@ -147,10 +171,12 @@ private:
     juce::Rectangle<int> styleArea, barArea;
     Timeline timeline;
     juce::OwnedArray<SlotStrip> strips;
+    StyleBrowser browser { *this };
     ProPanel proPanel;
     FinderPanel finderPanel;
     juce::Image background;
     int seenLicence = -1;
+    juce::TooltipWindow tooltips { this, 700 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AutoRollAudioProcessorEditor)
 };
