@@ -2,17 +2,17 @@
 
 AutoRoll is a host-synced instrument that plays snare rolls and build-ups. Set where the drop is, either a bar ("drop at bar 33") or a MIDI note that starts the roll. Pick a style and it plays the roll: snares that speed up, rise in velocity, pitch, filter, space and width, then the end fill (gap, flam, tom run or reverse snare), and the kick and crash on the drop.
 
-AutoRoll is an audio plugin (AU instrument + VST3 on macOS) built with [JUCE](https://juce.com) 8.
+AutoRoll is an audio plugin (AU instrument + VST3 on macOS, VST3 on Windows) built with [JUCE](https://juce.com) 8.
 
 Copyright (c) 2026 99 Hertz Limited
 
-## Status (1.1.0, local only)
+## Status (1.1.0)
 
-- 1.1 (2 Dec 2026): 14 styles (9 new: speed garage, bassline, hard dance, techno, jungle / DnB, breaks, afro house, deep / minimal, big room), measured from build/roll loops (see `~/Desktop/TO CHECK/91 - AutoRoll styles/README.md`). New: TRIPLETS (off / end / all), the roll on SNARE / CLAP / PERC, KICK ROLL, kick IN TILL FILL, a style browser (click the STYLE screen), tooltips. The original 5 styles render bit-identically to 1.0 (golden-hash test); styles are append-only.
+- 1.1 (2 Dec 2026): 14 styles (9 new: speed garage, bassline, hard dance, techno, jungle / DnB, breaks, afro house, deep / minimal, big room), measured from build/roll loops. New: TRIPLETS (off / end / all), the roll on SNARE / CLAP / PERC, KICK ROLL, kick IN TILL FILL, a style browser (click the STYLE screen), tooltips. The original 5 styles render bit-identically to 1.0 (golden-hash test); styles are append-only.
 
 - Licence id `autoroll`. **It is NOT yet in the server's `LICENCE_PRODUCTS` allowlist.** Add it (and a product row, the plugin_licence_map entry and the sales page `/autoroll`) before launch, or trials and activations will fail.
 - AU `aumu ARol Hz99`, bundle id `com.99hertz.autoroll`, accent acid chartreuse `#D4F23C`.
-- No Windows build yet. No GitHub repo yet.
+- Windows: `.github/workflows/windows.yml` builds the VST3 and an NSIS installer (`scripts/installer.nsi`) on every push to master.
 
 ## Licence
 
