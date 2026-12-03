@@ -1004,58 +1004,175 @@ static void editTests (const juce::File& outDir)
         expect (sameAudio (base, p->renderOffline (rate, bpm, 0.0, 34.0, true)), "RESET: bit-identical to the style again");
     }
 
-    std::printf ("\n-- START / END markers --\n");
+    std::printf ("\n-- START / END markers = a CROP (1.3.1) --\n");
     {
         auto p = makeProc (hz::LicenceInfo::pro, rate);
         p->applyStyle (0);
+        p->setParam ("dropBar", 33);
         const auto full = p->renderOffline (rate, bpm, 0.0, 40.0, true);
-        // "I like bars 4 to 8": bar 4 starts at beat 12 of the 8-bar roll, bar 8 ends on the drop (32)
-        expect (edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); }) && p->isEdited(), "START marker on bar 4");
-        const auto& pl = p->uiPlan();
-        expect (std::abs (pl.markFrom - 12.0) < 1.0e-9 && pl.markTo == pl.len && pl.plays (32.0) && ! pl.plays (11.9) && pl.plays (12.0), "bars 4-8 play, the drop plays too (end marker on the drop)");
-        const auto cut = p->renderOffline (rate, bpm, 0.0, 40.0, true);
-        expect (rmsRange (cut, 0, (int) std::floor (12.0 * spq)) == 0.0, "not a sample plays before the START marker (riser too)");
-        expect (rmsRange (cut, (int) (12.0 * spq), (int) (32.0 * spq)) > 0.01 && rmsRange (cut, (int) (32.0 * spq), (int) (34.0 * spq)) > 0.01, "bars 4-8 and the drop crash play");
-        // END marker before the drop: the roll stops there, the drop hits are cut too
-        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
-        const auto& pl2 = p->uiPlan();
-        expect (! pl2.plays (24.0) && ! pl2.plays (32.0) && pl2.plays (23.9), "END marker at bar 7: nothing from there, the drop is cut too");
-        const auto mid = p->renderOffline (rate, bpm, 0.0, 40.0, true);
-        expect (rmsRange (mid, (int) (32.0 * spq), (int) (34.0 * spq)) < 0.05 * rmsRange (full, (int) (32.0 * spq), (int) (34.0 * spq)), "no crash on the drop when the END marker is before it");
+        const auto fullPlan = p->playPlan();
+        expect (Timeline::lengthText (20.0, 4.0) == "5 bars" && Timeline::lengthText (18.0, 4.0) == "4 bars 2 beats" && Timeline::lengthText (4.0, 4.0) == "1 bar",
+                "lengths read in bars (+ beats)");
+        // "start at 4": START on the line of bar 4 (beat 12), END on the drop = the end of bar 8 -> bars 4-8 = 5 bars
+        expect (edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); }) && p->isEdited(), "START on bar 4");
         {
-            // what plays (the engine's own plan) = only hits between the markers
-            RollEngine e; e.prepare (rate, 512);
-            auto s = p->effectiveSettings (true); s.plan.bpm = bpm; e.setSettings (s); e.setEdits (p->editsPtr());
-            Transport t; t.playing = true; t.bpm = bpm; t.ppq = 0.0;
-            float L[64], R[64]; e.process (L, R, 64, t);
-            bool inside = ! e.getPlan().events.empty();
-            for (auto& ev : e.getPlan().events) inside &= ev.ppq >= 12.0 - 1.0e-9 && ev.ppq < 24.0;
-            expect (inside, "the engine's plan only has hits from 12 to 24");
+            const auto& pp = p->playPlan();
+            expect (std::abs (pp.cropLen() - 20.0) < 1.0e-9 && std::abs (pp.cropStart() - 12.0) < 1.0e-9 && pp.cropShift == 0.0, "crop 4-8 = 5 bars, bar 1 of it = beat 12, it already ends on the drop");
+            bool inside = true; for (auto& e : pp.events) inside &= e.ppq >= 12.0 - 1.0e-9;
+            expect (inside && hasHit (pp, crash, 32.0), "it plays bars 4-8 and the drop crash");
         }
-        // drag-out: only the marked range, starting at the START marker
-        auto dir = outDir.getChildFile ("drag-markers"); dir.deleteRecursively();
+        const auto cut = p->renderOffline (rate, bpm, 0.0, 40.0, true);
+        expect (rmsRange (cut, 0, (int) std::floor (12.0 * spq)) == 0.0, "not a sample plays before its bar 1 (riser too)");
+        expect (sameAudio (juce::AudioBuffer<float> (cut), cut) && rmsRange (cut, (int) (12.0 * spq), (int) (34.0 * spq)) > 0.01, "bars 4-8 and the drop play");
+
+        // END before the drop: the crop moves later so its END is on the drop
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        {
+            const auto& pp = p->playPlan();
+            const auto lastGen = [&] { double t = 0; for (auto& e : fullPlan.events) if (e.ppq < 24.0 - 1.0e-9) t = e.ppq; return t; }();
+            double lastCrop = 0; for (auto& e : pp.events) if (e.ppq < pp.len - 1.0e-9) lastCrop = e.ppq;
+            expect (std::abs (pp.cropShift - 8.0) < 1.0e-9 && std::abs (pp.cropStart() - 20.0) < 1.0e-9 && std::abs (lastCrop - (lastGen + 8.0)) < 1.0e-9,
+                    "crop 4-6 (3 bars) plays from beat 20; its last hit (" + juce::String (lastGen, 3) + ") lands " + juce::String (32.0 - lastCrop, 3) + " before the drop, as before END");
+            expect (hasHit (pp, crash, 32.0) && ! hasHit (pp, crash, 24.0 + 8.0 - 1.0e-3), "the drop crash is still on the drop");
+            int kicksAfter = 0; for (auto& e : pp.events) kicksAfter += e.slot == kick && e.ppq > pp.len + 1.0e-9;
+            expect (kicksAfter == 0, "cropped: still no kick after the drop");
+            // every hit of the stretch, same level / pitch / pan, 8 beats later
+            bool same = true; int n = 0;
+            for (auto& e : fullPlan.events)
+                if (e.ppq >= 12.0 - 1.0e-9 && e.ppq < 24.0 - 1.0e-9)
+                {
+                    const auto* c = hitAt (pp, e.slot, e.ppq + 8.0);
+                    same &= c != nullptr && c->gain == e.gain && c->semis == e.semis && c->pan == e.pan; ++n;
+                }
+            expect (same && n > 20, "the stretch keeps its sound: " + juce::String (n) + " hits, same level, pitch and pan, just later");
+            expect (std::abs (pp.filterHz (20.0) - fullPlan.filterHz (12.0)) < 1.0e-3f && std::abs (pp.lowPassHz (25.0) - fullPlan.lowPassHz (17.0)) < 1.0e-2f
+                    && std::abs (pp.riserLevel (31.0) - fullPlan.riserLevel (23.0)) < 1.0e-6f, "filter, low-pass and riser are read where the stretch came from (not re-shaped)");
+        }
+        // sample for sample: the cropped roll = that stretch of the full roll, moved (impulses, so nothing rings over)
+        {
+            auto render = [&] (const EditsPtr& ed, double fromQ, double toQ)
+            {
+                RollEngine e; e.prepare (rate, 512);
+                auto s = plainSettings (9); s.plan.bpm = 125.0; s.plan.filter = 0.0f; s.plan.space = 0.0f; s.plan.riser = 0.0f; s.plan.pitch = 0.0f;
+                s.plan.crash = true; s.plan.crashBuild = 2; s.plan.kick = kickRollHit; s.plan.velShape = velAccents;
+                e.setSettings (s); e.setEdits (ed);
+                for (int sl = 0; sl < numSlots; ++sl) e.setSample (sl, impulseSample (rate));
+                HostSim h; h.sr = rate; h.bpm = 125.0; h.ppq = fromQ;
+                const double spq125 = rate * 60.0 / 125.0;   // 23040: whole samples per beat
+                return runHost (e, h, (int) std::lround ((toQ - fromQ) * spq125), 512);
+            };
+            auto ed = std::make_shared<Edits>(); ed->madeLen = 32.0; ed->markFrom = 12.0; ed->markTo = 24.0;
+            // roll starts at bar 1 (ppq 0) with drop bar 9; render beats 12-24 of the plain roll and 20-32 of the crop
+            const auto a = render (nullptr, 12.0, 24.0), b = render (ed, 20.0, 32.0);
+            double worst = 0.0; for (size_t i = 0; i < a.size(); ++i) worst = juce::jmax (worst, (double) std::abs (a[i] - b[i]));
+            int hits = 0; for (float v : b) hits += std::abs (v) > 1.0e-3f;
+            expect (a.size() == b.size() && worst < 1.0e-6 && hits > 30, "the crop is the stretch sample for sample, 8 beats later (" + juce::String (hits) + " hits, max diff " + juce::String (worst, 8) + ")");
+        }
+        // drag-out: exactly the cropped roll from its bar 1 (+ the drop + 2 bars), the same audio as it plays
+        auto dir = outDir.getChildFile ("drag-crop"); dir.deleteRecursively();
         const auto w = p->renderAudio (dir), m = p->renderMidi (dir);
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (w));
-        expect (r != nullptr && std::abs (r->lengthInSamples / r->sampleRate - 12.0 * 60.0 / p->hostBpm()) < 0.01, "AUDIO drag: just the 3 marked bars (" + juce::String (r ? r->lengthInSamples / r->sampleRate : 0.0, 2) + " s)");
+        const auto pp = p->playPlan();
+        const auto ref = p->renderOffline (r != nullptr ? r->sampleRate : rate, p->hostBpm(), pp.cropStart(), pp.last, true);
+        juce::AudioBuffer<float> wav (2, r != nullptr ? (int) r->lengthInSamples : 0);
+        if (r != nullptr) r->read (&wav, 0, wav.getNumSamples(), 0, true, true);
+        double wd = 0.0; for (int c = 0; c < 2; ++c) for (int i = 0; i < juce::jmin (wav.getNumSamples(), ref.getNumSamples()); ++i) wd = juce::jmax (wd, (double) std::abs (wav.getSample (c, i) - ref.getSample (c, i)));
+        expect (r != nullptr && wav.getNumSamples() == ref.getNumSamples() && std::abs (r->lengthInSamples / r->sampleRate - (12.0 + 8.0) * 60.0 / p->hostBpm()) < 0.01 && wd < 1.0e-6,
+                "AUDIO drag: the 3-bar crop + 2 drop bars, sample for sample as it plays (24-bit, max diff " + juce::String (wd, 8) + ")");
         juce::MidiFile mf; juce::FileInputStream in (m); mf.readFrom (in);
         int notes = 0, crashes = 0; double firstTick = 1.0e9, lastTick = 0.0;
         if (mf.getNumTracks() > 0) for (auto* ev : *mf.getTrack (0)) if (ev->message.isNoteOn()) { ++notes; crashes += ev->message.getNoteNumber() == 49; firstTick = juce::jmin (firstTick, ev->message.getTimeStamp()); lastTick = juce::jmax (lastTick, ev->message.getTimeStamp()); }
-        int inRange = 0; for (auto& e : p->uiPlan().events) inRange += e.ppq >= 12.0 - 1.0e-9 && e.ppq < 24.0 - 1.0e-9;
-        expect (notes == inRange && firstTick == 0.0 && lastTick < 12.0 * 960 && crashes == 2, "MIDI drag: " + juce::String (notes) + " notes = the hits from bar 4 to 7 (2 bar crashes), starting at 0, nothing at the drop");
-        // markers + LENGTH: they stay against the drop; double-click (full) resets them; RESET too
-        p->setParam ("length", 4);   // 16 bars
-        expect (std::abs (p->uiPlan().markFrom - 44.0) < 1.0e-9 && std::abs (p->uiPlan().markTo - 56.0) < 1.0e-9, "LENGTH 16: the markers stay the same distance from the drop");
-        p->setParam ("length", 3);
-        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); });
-        expect (! p->isEdited() && ! p->uiPlan().trimmed(), "markers back to the full build (and nothing else edited: not EDITED)");
-        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+        int inCrop = 0; for (auto& e : fullPlan.events) inCrop += (e.ppq >= 12.0 - 1.0e-9 && e.ppq < 24.0 - 1.0e-9) || e.ppq >= 32.0 - 1.0e-9;
+        expect (notes == inCrop && firstTick == 0.0 && std::abs (lastTick - 12.0 * 960) < 1.0e-6, "MIDI drag: " + juce::String (notes) + " notes = the crop + the drop, from 0, the drop at its bar 4");
+        // MIDI NOTE trigger: the note is the crop's bar 1
+        {
+            RollEngine e; e.prepare (rate, 256);
+            auto s = p->effectiveSettings (true); s.trigger = midiNote; s.plan.bpm = bpm; e.setSettings (s); e.setEdits (p->editsPtr());
+            Transport t; t.playing = true; t.bpm = bpm; t.ppq = 100.0;
+            float L[256], R[256]; const int note = 0;
+            e.process (L, R, 256, t, &note, 1);
+            expect (std::abs (e.uiRel.load() - (20.0 + 256 * bpm / 60.0 / rate)) < 1.0e-6, "MIDI NOTE: the note starts the crop (its bar 1)");
+        }
+        // non-destructive: edits in the cut-away bars are kept and come back with the markers
         p->resetEdits();
-        expect (! p->uiPlan().trimmed(), "RESET resets the markers too");
-        // the demo: bars 4 to 8 of the tech house build vs the whole build
+        edit (*p, [] (Edits& x, const Plan& g) { return addHit (x, g, kick, 2.0); });   // a kick in bar 1
+        const auto before = p->renderOffline (rate, bpm, 0.0, 40.0, true);
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        expect (! hasHit (p->playPlan(), kick, 2.0) && hasHit (p->uiPlan(), kick, 2.0), "cropped: the kick in bar 1 doesn't play, but it's kept (shown faintly)");
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 4.0, 24.0); });
+        expect (std::abs (p->playPlan().cropStart() - 12.0) < 1.0e-9, "dragging START back renumbers live (bar 2 is now bar 1)");
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); });
+        expect (sameAudio (before, p->renderOffline (rate, bpm, 0.0, 40.0, true)) && hasHit (p->playPlan(), kick, 2.0), "markers dragged all the way back: bit-identical to before the crop, the kick is back");
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        p->undoEdit();
+        expect (sameAudio (before, p->renderOffline (rate, bpm, 0.0, 40.0, true)), "UNDO the crop: bit-identical again");
+        p->resetEdits();
+        expect (sameAudio (full, p->renderOffline (rate, bpm, 0.0, 40.0, true)), "RESET: the style's roll, bit-identical");
+        // with no other edits, a crop undone = the plain roll (no edit layer at all)
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); });
+        expect (! p->isEdited(), "crop dragged back with nothing else edited: not EDITED");
+        // LENGTH: the crop stays the same distance from the drop
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        p->setParam ("length", 4);
+        expect (std::abs (p->uiPlan().markFrom - 44.0) < 1.0e-9 && std::abs (p->uiPlan().markTo - 56.0) < 1.0e-9, "LENGTH 16: the crop stays the same distance from the drop");
+        p->setParam ("length", 3);
+        // the review WAV: bars 4 to 8 of the tech house build, cropped (its bar 1 = old bar 4)
+        p->resetEdits();
         edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
         auto trimmed = p->renderOffline (44100.0, bpm, 12.0, 40.0, true);
-        writeWav (outDir.getChildFile ("edit-3 - tech house bars 4 to 8 (markers).wav"), trimmed, 44100.0);
+        writeWav (outDir.getChildFile ("edit-3 - tech house cropped to bars 4-8.wav"), trimmed, 44100.0);
+        p->resetEdits();
+        edit (*p, [] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+        auto early = p->renderOffline (44100.0, bpm, 20.0, 40.0, true);
+        writeWav (outDir.getChildFile ("edit-4 - tech house cropped to bars 4-6, into the drop.wav"), early, 44100.0);
+    }
+
+
+    std::printf ("\n-- zoom: hit-testing at every zoom --\n");
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, rate);
+        p->applyStyle (3);   // TRANCE BUILD: 16 bars
+        p->setParam ("length", 4); p->setParam ("curveType", 0); p->setParam ("endRate", 3);   // 16 bars, steps to 1/64
+        std::unique_ptr<juce::AudioProcessorEditor> edp (p->createEditor());
+        auto& tl = dynamic_cast<AutoRollAudioProcessorEditor*> (edp.get())->notes();
+        const auto& pl = p->uiPlan();
+        auto check = [&] (const juce::String& what, double minGapPx)
+        {
+            int tried = 0, ok = 0; float minGap = 1.0e9f;
+            const auto ev = laneOf (pl, snare);
+            for (size_t i = 0; i < ev.size(); ++i)
+            {
+                const float x = tl.xOf (ev[i].ppq);
+                if (! tl.inView (x)) continue;
+                const float gapL = i > 0 ? x - tl.xOf (ev[i - 1].ppq) : 1.0e9f, gapR = i + 1 < ev.size() ? tl.xOf (ev[i + 1].ppq) - x : 1.0e9f;
+                if (juce::jmin (gapL, gapR) < minGapPx) continue;   // too close to click apart at this zoom
+                minGap = juce::jmin (minGap, juce::jmin (gapL, gapR));
+                int slot = -1; double q = -1.0;
+                ++tried; ok += tl.hitAt ({ x + 1.0f, tl.laneCentreY (snare) }, slot, q) && slot == snare && std::abs (q - ev[i].ppq) < 1.0e-9;
+            }
+            expect (tried > 10 && ok == tried, what + ": " + juce::String (ok) + "/" + juce::String (tried) + " hits grabbed where they're drawn");
+            return minGap;
+        };
+        tl.setZoom (1.0, 0.0);
+        check ("zoomed out (the whole 16 bars)", 4.0);
+        tl.setZoom (tl.maxZoom(), 60.0);   // the last bar of 1/64s
+        const float g64 = check ("zoomed all the way in on the 1/64 run", 0.0);
+        expect (g64 >= 8.0f, "zoomed in, 1/64 hits are " + juce::String (g64, 1) + " px apart (easy to click)");
+        tl.setZoom (4.0, 30.0);
+        check ("zoom x4", 4.0);
+        int slot = -1; double q = 0.0;
+        tl.setZoom (tl.maxZoom(), 60.0);
+        tl.hitAt ({ tl.xOf (62.0) + 0.5f, tl.laneCentreY (kick) }, slot, q);
+        expect (slot == kick && std::abs (q - 62.0) < 0.004, "zoomed in, an empty spot in the kick lane maps to its beat (" + juce::String (q, 4) + ")");
+        tl.fit();
+        for (int i = 0; i < 40; ++i) tl.tick();
+        expect (std::abs (tl.zoomLevel() - 1.0) < 1.0e-9, "FIT: back to the whole roll");
+        p->uiZoom = 3.0; p->uiViewStart = 12.0;
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto q2 = makeProc (hz::LicenceInfo::pro, rate); q2->setStateInformation (mb.getData(), (int) mb.getSize());
+        expect (q2->uiZoom == 3.0 && q2->uiViewStart == 12.0, "the zoom is saved with the session (a view setting)");
     }
 
     std::printf ("\n-- save / load --\n");
@@ -1138,6 +1255,153 @@ static void editTests (const juce::File& outDir)
         writeWav (outDir.getChildFile ("edit-1 - tech house as the style makes it.wav"), orig, 44100.0);
         writeWav (outDir.getChildFile ("edit-2 - tech house edited.wav"), edited, 44100.0);
         expect (! sameAudio (orig, edited), "review WAVs written (original vs edited)");
+    }
+}
+
+
+// ── 1.4 per-sound controls + MUTE / SOLO ─────────────────────────────────────
+static void soundTests (const juce::File& outDir)
+{
+    std::printf ("\n== Per-sound controls + mute / solo (1.4) ==\n");
+    const double rate = 48000.0, bpm = 124.0;
+    auto setup = [] (APP& p)
+    {
+        p.applyStyle (1);   // HOUSE: snare + clap + crash + flam
+        p.setParam ("kick", kickRollHit); p.setParam ("fill", fillToms); p.setParam ("riser", 30.0f);
+    };
+    auto fx = [] (APP& p, int slot, int k, float v) { p.setParam (AutoRollAudioProcessor::fxId (slot, k).toRawUTF8(), v); };
+    auto render = [&] (APP& p) { return p.renderOffline (rate, bpm, 0.0, 40.0, true); };
+    auto maxDiff = [] (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+    {
+        double w = 0.0;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < juce::jmin (a.getNumSamples(), b.getNumSamples()); ++i) w = juce::jmax (w, (double) std::abs (a.getSample (c, i) - b.getSample (c, i)));
+        return w;
+    };
+    auto p = makeProc (hz::LicenceInfo::pro, rate);
+    setup (*p);
+    const auto base = render (*p);
+    // each control changes the render of its own slot only: (all, changed) - (all) == (solo, changed) - (solo)
+    {
+        const char* ctl[] = { "PAN", "FILTER", "SPACE", "TUNE", "DRIVE" };
+        bool allOk = true; juce::String bad;
+        for (int slot = 0; slot < numSlots; ++slot)
+            for (int c = 0; c < 5; ++c)
+            {
+                auto change = [&] (APP& q, bool on)
+                {
+                    if (c == 0) fx (q, slot, 0, on ? 80.0f : 0.0f);
+                    if (c == 1) { fx (q, slot, 1, on ? 1.0f : 0.0f); fx (q, slot, 2, 800.0f); }
+                    if (c == 2) fx (q, slot, 4, on ? 70.0f : 0.0f);
+                    if (c == 3) fx (q, slot, 5, on ? 5.0f : 0.0f);
+                    if (c == 4) fx (q, slot, 7, on ? 80.0f : 0.0f);
+                };
+                change (*p, true); const auto all1 = render (*p); change (*p, false);
+                fx (*p, slot, 9, 1.0f);
+                const auto solo0 = render (*p); change (*p, true); const auto solo1 = render (*p); change (*p, false);
+                fx (*p, slot, 9, 0.0f);
+                double d = 0.0, moved = 0.0;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < base.getNumSamples(); ++i)
+                    {
+                        const double da = all1.getSample (ch, i) - base.getSample (ch, i), ds = solo1.getSample (ch, i) - solo0.getSample (ch, i);
+                        d = juce::jmax (d, std::abs (da - ds)); moved = juce::jmax (moved, std::abs (da));
+                    }
+                const bool ok = d < 2.0e-4 && moved > 1.0e-3;
+                if (! ok) { allOk = false; bad << slotNames[slot] << " " << ctl[c] << " (" << juce::String (d, 6) << "/" << juce::String (moved, 4) << ") "; }
+            }
+        expect (allOk, "every control (pan, filter, space, tune, drive) on every sound changes that sound only " + bad);
+        expect (maxDiff (base, render (*p)) == 0.0, "all back to 0: bit-identical to the 1.3 render (defaults change nothing)");
+    }
+    // pan law: equal power (sin / cos), +100 % = 0.85 of the way (as the roll's own pan)
+    {
+        auto q = makeProc (hz::LicenceInfo::pro, rate);
+        q->applyStyle (0); q->setParam ("width", 0.0f); q->setParam ("space", 0.0f); q->setParam ("riser", 0.0f);
+        fx (*q, snare, 9, 1.0f);
+        auto energy = [] (const juce::AudioBuffer<float>& b, int ch) { double e = 0; for (int i = 0; i < b.getNumSamples(); ++i) e += b.getSample (ch, i) * b.getSample (ch, i); return e; };
+        const auto c0 = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
+        fx (*q, snare, 0, 100.0f);
+        const auto r1 = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
+        const double th = 1.85 * juce::MathConstants<double>::pi / 4.0, want = std::tan (th) * std::tan (th);
+        const double ratio = energy (r1, 1) / juce::jmax (1.0e-12, energy (r1, 0));
+        // (the built-in snare is itself a little stereo: centre within 1 %)
+        expect (std::abs (energy (c0, 0) - energy (c0, 1)) < 0.01 * energy (c0, 0) && std::abs (ratio / want - 1.0) < 0.02
+                && std::abs ((energy (r1, 0) + energy (r1, 1)) / (energy (c0, 0) + energy (c0, 1)) - 1.0) < 0.02,
+                "pan law: centre = equal, PAN R100 = R/L energy " + juce::String (ratio, 1) + " (sin/cos law " + juce::String (want, 1) + "), total power kept");
+    }
+    // filter BUILD vs static: a low-pass at 500 Hz that opens with the build is far brighter just before the drop
+    {
+        auto q = makeProc (hz::LicenceInfo::pro, rate);
+        q->applyStyle (0); q->setParam ("filter", 0.0f); q->setParam ("riser", 0.0f); q->setParam ("space", 0.0f);
+        fx (*q, snare, 9, 1.0f); fx (*q, snare, 1, 1.0f); fx (*q, snare, 2, 500.0f);
+        auto hf = [] (const juce::AudioBuffer<float>& b, double fromQ, double toQ, double spq)
+        { double e = 0; for (int i = (int) (fromQ * spq) + 1; i < (int) (toQ * spq); ++i) { const double d = b.getSample (0, i) - b.getSample (0, i - 1); e += d * d; } return e; };
+        const double spq = rate * 60.0 / 126.0;
+        const auto st = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
+        fx (*q, snare, 3, 1.0f);
+        const auto bu = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
+        const double early = hf (bu, 0.0, 4.0, spq) / juce::jmax (1.0e-12, hf (st, 0.0, 4.0, spq)), late = hf (bu, 28.0, 32.0, spq) / juce::jmax (1.0e-12, hf (st, 28.0, 32.0, spq));
+        expect (early < 2.0 && late > 8.0, "FILTER BUILD: about the same as static at the start (x" + juce::String (early, 2) + " highs), wide open before the drop (x" + juce::String (late, 1) + ")");
+    }
+    // MUTE / SOLO
+    {
+        fx (*p, clap, 8, 1.0f);
+        const auto noClap = render (*p);
+        fx (*p, clap, 8, 0.0f);
+        for (int s = 0; s < numSlots; ++s) fx (*p, s, 9, s == clap ? 1.0f : 0.0f);
+        const auto onlyClap = render (*p);
+        for (int s = 0; s < numSlots; ++s) fx (*p, s, 8, 1.0f);
+        const auto none = render (*p);   // (the riser stays: it isn't a lane)
+        for (int s = 0; s < numSlots; ++s) { fx (*p, s, 8, 0.0f); fx (*p, s, 9, 0.0f); }
+        double d = 0.0;
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < base.getNumSamples(); ++i)
+            d = juce::jmax (d, (double) std::abs ((base.getSample (c, i) - noClap.getSample (c, i)) - (onlyClap.getSample (c, i) - none.getSample (c, i))));
+        expect (d < 2.0e-4 && maxDiff (base, noClap) > 1.0e-3, "MUTE clap removes exactly the clap (all - muted == clap solo), diff " + juce::String (d, 7));
+        auto aud = [&] { juce::String a; for (int s = 0; s < numSlots; ++s) a << (p->isAudible (s) ? "1" : "0"); return a; };
+        p->muteSolo (snare, true); p->muteSolo (kick, true);
+        expect (aud() == "10010", "two solos add up (snare + kick heard): " + aud());
+        p->muteSolo (kick, false);
+        expect (aud() == "10000", "MUTE beats SOLO on the same lane: " + aud());
+        p->muteSolo (crash, true, AutoRollAudioProcessor::msExclusive);
+        expect (aud() == "00100" && ! p->isSoloed (snare), "ALT-click solo: only the crash: " + aud());
+        p->muteSolo (crash, true, AutoRollAudioProcessor::msClearAll);
+        expect (aud() == "11101", "CMD-click: solos cleared (the kick is still muted): " + aud());
+        // undo each step (same history as the note edits), through the parameters (the host sees it)
+        const juce::String states[] = { "00100", "10000", "10010", "10000", "11111" };
+        bool undoOk = true;
+        for (auto& st : states) { p->undoEdit(); undoOk &= aud() == st; }
+        expect (undoOk && maxDiff (base, render (*p)) == 0.0, "UNDO walks back clear-all, exclusive, mute, solo, solo: each state exact, then the render is the original");
+        p->redoEdit(); p->redoEdit();
+        expect (aud() == "10010", "REDO: " + aud());
+        p->muteSolo (snare, true, AutoRollAudioProcessor::msClearAll);
+        // drag-out follows MUTE / SOLO
+        p->muteSolo (clap, false);
+        auto dir = outDir.getChildFile ("drag-mute"); dir.deleteRecursively();
+        const auto m = p->renderMidi (dir);
+        juce::MidiFile mf; juce::FileInputStream in (m); mf.readFrom (in);
+        int claps = 0, snares = 0; if (mf.getNumTracks() > 0) for (auto* ev : *mf.getTrack (0)) if (ev->message.isNoteOn()) { claps += ev->message.getNoteNumber() == 39; snares += ev->message.getNoteNumber() == 38; }
+        expect (claps == 0 && snares > 10, "MIDI drag with the clap muted: no clap notes (" + juce::String (snares) + " snares)");
+        const auto w = p->renderAudio (dir);
+        expect (w.existsAsFile() && maxDiff (noClap, render (*p)) == 0.0, "AUDIO drag = the render with the clap muted");
+        // save / load
+        fx (*p, kick, 0, -40.0f); fx (*p, kick, 1, 2.0f); fx (*p, kick, 2, 180.0f); fx (*p, kick, 3, 1.0f); fx (*p, crash, 4, 50.0f); fx (*p, snare, 5, 3.0f); fx (*p, snare, 6, 1.0f); fx (*p, fill, 7, 40.0f);
+        const auto a = render (*p);
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto q = makeProc (hz::LicenceInfo::pro, rate); q->setStateInformation (mb.getData(), (int) mb.getSize());
+        expect (maxDiff (a, render (*q)) == 0.0 && ! q->isAudible (clap), "per-sound controls + mute come back with the session: bit-identical");
+        // free: the per-sound controls don't play (saved), MUTE / SOLO work
+        auto f = makeProc (hz::LicenceInfo::none, rate);
+        f->setStateInformation (mb.getData(), (int) mb.getSize());
+        const auto e = f->effectiveSettings (false);
+        expect (e.fx[kick].pan == 0.0f && e.fx[kick].filterType == 0 && e.fx[snare].tune == 0.0f && f->usesUpgradeSettings(), "free: per-sound controls are saved but don't play (upgrade)");
+        expect (f->muteSolo (snare, false) && ! f->isAudible (snare) && f->undoEdit() && f->isAudible (snare), "free: MUTE / SOLO (and their undo) work");
+        // CPU with every chain on
+        for (int s = 0; s < numSlots; ++s) { fx (*q, s, 1, 1.0f); fx (*q, s, 3, 1.0f); fx (*q, s, 4, 40.0f); fx (*q, s, 7, 50.0f); fx (*q, s, 5, 2.0f); }
+        q->applyStyle (3); q->setParam ("length", 4); q->setParam ("endRate", 3); q->setParam ("clap", 1); q->setParam ("riser", 100);
+        for (int s = 0; s < numSlots; ++s) { fx (*q, s, 1, 1.0f); fx (*q, s, 3, 1.0f); fx (*q, s, 4, 40.0f); fx (*q, s, 7, 50.0f); fx (*q, s, 5, 2.0f); }
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        auto big = q->renderOffline (48000.0, 138.0, -8.0, 72.0, true);
+        const double ms = juce::Time::getMillisecondCounterHiRes() - t0, secs = big.getNumSamples() / 48000.0;
+        expect (ms < secs * 1000.0 * 0.05, "CPU, trance 16 bars to 1/64 with every sound's filter + drive + space + tune on: " + juce::String (100.0 * ms / (secs * 1000.0), 2) + "% of real time");
     }
 }
 
@@ -1236,6 +1500,35 @@ static void snapshots (const juce::File& outDir)
         p.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
     });
     snap ("ui-23-notes-free.png", hz::LicenceInfo::none, [] (APP& p) { p.applyStyle (0); });
+    // 1.3.1 crop + zoom
+    snap ("ui-24-crop-bars-4-to-8.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (0);
+        p.edit ([] (Edits& x, const Plan& g) { return addHit (x, g, kick, 2.0); });   // kept in the cut-away bars
+        p.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, g.len); });
+    });
+    snap ("ui-25-crop-bars-4-to-6-into-the-drop.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (0);
+        p.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 12.0, 24.0); });
+    });
+    snap ("ui-26-zoomed-in-1-64.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (3); p.setParam ("length", 4); p.setParam ("curveType", 0); p.setParam ("endRate", 3);
+    }, [] (AutoRollAudioProcessorEditor& e) { e.notes().setZoom (8.0, 52.0); });
+    // 1.4 per-sound controls + mute / solo
+    snap ("ui-27-kick-sound-low-pass-build.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (0);
+        auto fx = [&p] (int k, float v) { p.setParam (AutoRollAudioProcessor::fxId (kick, k).toRawUTF8(), v); };
+        fx (1, 1.0f); fx (2, 180.0f); fx (3, 1.0f); fx (0, -30.0f); fx (7, 35.0f);
+        p.selectedSlot = kick;
+    });
+    snap ("ui-28-mute-solo.png", hz::LicenceInfo::pro, [] (APP& p)
+    {
+        p.applyStyle (1); p.setParam ("kick", kickRollHit);
+        p.muteSolo (clap, false); p.muteSolo (snare, true); p.muteSolo (kick, true);
+    });
 }
 
 // ── Golden renders: the original 5 styles must render bit-identically forever (old sessions sound the same) ──
@@ -1479,7 +1772,7 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI init;
     if (argc < 2) { std::printf ("usage: AutoRollTest <outdir> [quick] | ui <outdir> | demos <outdir>\n"); return 2; }
     const juce::String mode (argv[1]);
-    const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "styles" || mode == "golden" || mode == "render";
+    const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "sound" || mode == "styles" || mode == "golden" || mode == "render";
     const juce::File outDir (sub ? juce::File::getCurrentWorkingDirectory().getChildFile (argc > 2 ? argv[2] : ".")
                                  : juce::File::getCurrentWorkingDirectory().getChildFile (mode));
     if (mode != "render") outDir.createDirectory();
@@ -1517,6 +1810,7 @@ int main (int argc, char** argv)
         return 0;
     }
     if (mode == "demos") { demos (outDir); return hztest::failures == 0 ? 0 : 1; }
+    if (mode == "sound") { soundTests (outDir); std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1; }
     if (mode == "edit") { editTests (outDir); std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1; }
 
     planTests();
@@ -1527,6 +1821,7 @@ int main (int argc, char** argv)
     processorTests (outDir);
     styleTests();
     editTests (outDir);
+    soundTests (outDir);
     demos (outDir);
     cpuTest();
     if (argc < 3 || juce::String (argv[2]) != "quick") snapshots (outDir);

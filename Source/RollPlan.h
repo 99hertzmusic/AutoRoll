@@ -102,15 +102,21 @@ struct Plan
     std::vector<double> times;       // scratch (reserved: build() never allocates)
     std::vector<Event> scratch;      // 1.3: scratch for the note editor's merge (reserved)
     int rollHits = 0;                // snare hits of the roll itself (no fill / layers)
-    // 1.3 START / END markers (relative ppq): only hits from markFrom up to markTo play. markTo == len = the end marker
-    // is on the drop, so the drop's crash / kick play too; pulled in before the drop, the drop hits are cut as well.
-    double markFrom = 0.0, markTo = 32.0;
+    // 1.3 START / END markers, 1.3.1 a CROP (Sam: "if you change the loop to start at 4 that should be the new 1"):
+    // only the stretch from markFrom to markTo is the roll; it plays leading into the drop, so it's moved cropShift
+    // later (= len - markTo) and its END lands on the drop. The drop's crash / kick stay on the drop. Every rise is
+    // read at a hit's ORIGINAL place (src()), so the stretch sounds exactly as it did inside the full build.
+    // markFrom / markTo are in the original timeline; an untrimmed plan (the editor's view) has cropShift 0.
+    double markFrom = 0.0, markTo = 32.0, cropShift = 0.0;
 
     Plan() { events.reserve (maxEvents); times.reserve (maxEvents); scratch.reserve (maxEvents); }
     bool trimmed() const { return markFrom > 1.0e-9 || markTo < len - 1.0e-9; }
-    bool plays (double rel) const
+    double cropLen() const { return markTo - markFrom; }
+    double cropStart() const { return markFrom + cropShift; }          // where the (cropped) roll starts, as it plays
+    double src (double rel) const { return rel < len ? rel - cropShift : rel; }   // play time -> original time
+    bool plays (double rel) const   // original time: inside the crop, or the drop
     {
-        if (markTo >= len - 1.0e-9 && rel >= len - 1.0e-9) return true;   // the drop (only with the end marker on it)
+        if (rel >= len - 1.0e-9) return true;
         return rel >= markFrom - 1.0e-9 && rel < markTo - 1.0e-9;
     }
 
@@ -119,6 +125,7 @@ struct Plan
     bool inRoll (double rel) const { return rel >= 0.0 && rel < len; }
     float filterHz (double rel) const
     {
+        rel = src (rel);
         if (! inRoll (rel) || s.filter <= 0.0f || s.filterMode == filterLowPass) return 20.0f;
         const double maxHz = 20.0 * std::pow (60.0, (double) s.filter);    // 100 % = 1.2 kHz, 60 % = 233 Hz
         return (float) (20.0 * std::pow (maxHz / 20.0, std::pow (progress (rel), 1.6)));
@@ -130,16 +137,17 @@ struct Plan
     float lpStartHz() const { return (float) (20000.0 * std::pow (150.0 / 20000.0, (double) s.filter)); }
     float lowPassHz (double rel) const
     {
+        rel = src (rel);
         if (! inRoll (rel) || s.filter <= 0.0f || s.filterMode != filterLowPass) return lpOpenHz;
         const double f0 = lpStartHz();
         return (float) (f0 * std::pow (lpOpenHz / f0, std::pow (progress (rel), 1.15)));
     }
-    float send (double rel) const   { return inRoll (rel) ? (float) (s.space * std::pow (progress (rel), 1.4)) : 0.0f; }
-    float spread (double rel) const { return inRoll (rel) ? (float) (s.width * progress (rel)) : 0.0f; }
-    float riserLevel (double rel) const { return inRoll (rel) && rel >= markFrom && rel < markTo ? (float) (s.riser * std::pow (progress (rel), 2.0)) : 0.0f; }
-    float riserHz (double rel) const { return (float) (350.0 * std::pow (24.0, progress (rel))); }
+    float send (double rel) const   { rel = src (rel); return inRoll (rel) ? (float) (s.space * std::pow (progress (rel), 1.4)) : 0.0f; }
+    float spread (double rel) const { rel = src (rel); return inRoll (rel) ? (float) (s.width * progress (rel)) : 0.0f; }
+    float riserLevel (double rel) const { rel = src (rel); return inRoll (rel) && rel >= markFrom && rel < markTo ? (float) (s.riser * std::pow (progress (rel), 2.0)) : 0.0f; }
+    float riserHz (double rel) const { rel = src (rel); return (float) (350.0 * std::pow (24.0, progress (rel))); }
     // 0 inside the GAP, else 1
-    float gate (double rel) const { return s.fill == fillGap && rel >= fillStart && rel < len ? 0.0f : 1.0f; }
+    float gate (double rel) const { rel = src (rel); return s.fill == fillGap && rel >= fillStart && rel < len ? 0.0f : 1.0f; }
 };
 
 inline double fillLengthBeats (const Settings& s)
@@ -249,7 +257,7 @@ inline void build (const Settings& in, Plan& p)
     p.s = in;
     const auto& s = p.s;
     p.len = std::max (1, s.lengthBars) * s.beatsPerBar;
-    p.markFrom = 0.0; p.markTo = p.len;
+    p.markFrom = 0.0; p.markTo = p.len; p.cropShift = 0.0;
     p.events.clear();
     p.rollHits = 0;
     const double fillQ = s.fill == fillNone ? 0.0 : std::min (fillLengthBeats (s), p.len);

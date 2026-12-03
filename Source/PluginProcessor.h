@@ -72,6 +72,7 @@ public:
     void setParam (const char* id, float plainValue);
     const roll::Plan& uiPlan();                                      // the plan as it plays, edits in, markers not trimmed (message thread)
     const roll::Plan& genPlan();                                     // the plan as the style + dials make it (no edits)
+    const roll::Plan& playPlan();                                    // 1.3.1: what plays (the crop moved onto the drop)
 
     // ── 1.3 NOTE EDITOR (message thread). Edits are a layer on the generated roll (Source/RollEdit.h). Upgrade only
     // (ar::gate::edit): free shows the lanes, and edits saved in a session don't play until the upgrade. ──
@@ -87,7 +88,17 @@ public:
     bool redoEdit();
     bool canUndoEdit() const { return ! undoStack.empty(); }
     bool canRedoEdit() const { return ! redoStack.empty(); }
+    // ── 1.4 per-sound controls (params <slot><Pan|Filter|Cutoff|FilterBuild|Space|Tune|TuneBuild|Drive|Mute|Solo>) ──
+    static juce::String fxId (int slot, int k);   // k: 0 Pan ... 8 Mute, 9 Solo
+    static const char* slotParamPrefix (int slot);
+    enum MuteSoloMode { msToggle = 0, msExclusive, msClearAll };
+    bool muteSolo (int slot, bool solo, MuteSoloMode mode = msToggle);   // one UNDO step per click
+    bool isMuted (int slot) const;
+    bool isSoloed (int slot) const;
+    bool isAudible (int slot) const;
+    void pushParamUndo (const std::vector<int>& paramIndices);           // an UNDO step for these parameters
     int uiGrid = 16;                                                 // the editor's grid (hits per whole note), not saved
+    double uiZoom = 1.0, uiViewStart = 0.0;                          // 1.3.1 the editor's zoom (a view setting, saved with the session)
 
     // ── Sounds ──────────────────────────────────────────────────────────────
     struct SlotSource { int builtin = 0; juce::String path; };
@@ -124,15 +135,19 @@ public:
 private:
     void timerCallback() override;
     void setEdits (roll::EditsPtr e);   // publish to the audio thread
-    struct UndoEntry { roll::EditsPtr edits; std::vector<float> params; };   // params: only for a STYLE pick (it clears the edits)
+    struct UndoEntry { roll::EditsPtr edits; std::vector<std::pair<int, float>> params; };   // params it covers (a STYLE pick: all; MUTE / SOLO: those)
     UndoEntry captureEdits (bool withParams) const;
+    UndoEntry captureParams (const std::vector<int>& which) const;
+    UndoEntry captureLike (const UndoEntry& like) const;
+    std::vector<int> muteSoloParamIndices() const;
+    std::array<std::array<std::atomic<float>*, 10>, roll::numSlots> fxParams {};
     void restore (const UndoEntry& u);
     std::vector<UndoEntry> undoStack, redoStack;
     roll::EditsPtr edits;                           // message thread
     roll::EditsPtr pendingEdits, audioEdits;        // sampleLock / audio thread
     bool editsDirty = false;
     std::vector<roll::EditsPtr> retiredEdits;       // freed on the timer once nothing else holds them
-    roll::Plan genPlanCache;
+    roll::Plan genPlanCache, playPlanCache;
     roll::EditsPtr uiPlanEdits;
     bool uiPlanUnlocked = false;
     void publishSlots();

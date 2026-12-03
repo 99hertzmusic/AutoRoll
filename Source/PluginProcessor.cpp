@@ -29,6 +29,10 @@ const char* const upgradeParamIds[] = { "style", "swing", "pitch", "filter", "sp
                                         "fill", "fillLength", "clapLevel", "crashLevel", "kickLevel", "fillLevel",
                                         "triplet", "voice", "kickRoll", "filterMode", "crashBuild", "kickRollBars" };
 
+// 1.4 per-sound parameter ids: <prefix><Pan|Filter|Cutoff|FilterBuild|Space|Tune|TuneBuild|Drive|Mute|Solo>
+const char* const fxSuffix[] = { "Pan", "Filter", "Cutoff", "FilterBuild", "Space", "Tune", "TuneBuild", "Drive", "Mute", "Solo" };
+enum FxIndex { fxPan = 0, fxFilter, fxCutoff, fxFilterBuild, fxSpace, fxTune, fxTuneBuild, fxDrive, fxMute, fxSolo, numFx };
+
 // KICK ROLL length choice <-> bars
 int kickRollChoice (int bars) { return bars <= 1 ? 0 : bars >= 4 ? 2 : 1; }
 
@@ -86,6 +90,23 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     choice ("filterMode", "Filter type", { "High-pass up", "Low-pass opens" }, d.filterMode);
     choice ("crashBuild", "Crash on every beat", { "Off", "Last bar", "Last 2 bars" }, d.crashBuild);
     choice ("kickRollBars", "Kick roll length", { "1 bar", "2 bars", "4 bars" }, kickRollChoice (d.kickRollBars));
+    // 1.4 (appended): per-sound controls + MUTE / SOLO, one set per slot. Defaults = the 1.3 sound exactly.
+    for (int s = 0; s < numSlots; ++s)
+    {
+        const String px (slotParamPrefix (s)), nm (String (slotNames[s]).substring (0, 1) + String (slotNames[s]).substring (1).toLowerCase());
+        const String name = s == fill ? String ("Fill") : nm.upToFirstOccurrenceOf (" ", false, false);
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Pan", 1 }, name + " pan", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("%")));
+        l.add (std::make_unique<AudioParameterChoice> (ParameterID { px + "Filter", 1 }, name + " filter", StringArray { "Off", "Low-pass", "High-pass" }, 0));
+        NormalisableRange<float> hz (20.0f, 20000.0f); hz.setSkewForCentre (632.0f);
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Cutoff", 1 }, name + " cutoff", hz, 1000.0f, AudioParameterFloatAttributes().withLabel ("Hz")));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "FilterBuild", 1 }, name + " filter build", false));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Space", 1 }, name + " space", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("%")));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Tune", 1 }, name + " tune", NormalisableRange<float> (-12.0f, 12.0f, 0.5f), 0.0f, AudioParameterFloatAttributes().withLabel ("st")));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "TuneBuild", 1 }, name + " tune build", false));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Drive", 1 }, name + " drive", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("%")));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "Mute", 1 }, name + " mute", false));
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "Solo", 1 }, name + " solo", false));
+    }
     return l;
 }
 
@@ -102,6 +123,9 @@ AutoRollAudioProcessor::AutoRollAudioProcessor()
             rawParams.push_back ({ id->toRawUTF8(), apvts.getRawParameterValue (*id) });
         }
     for (int s = 0; s < numSlots; ++s) { chosen[(size_t) s] = builtinSample (s, 0); sources[(size_t) s] = { 0, {} }; }
+    for (int s = 0; s < numSlots; ++s)
+        for (int k = 0; k < numFx; ++k)
+            fxParams[(size_t) s][(size_t) k] = apvts.getRawParameterValue (fxId (s, k));
     noteOffsets.reserve (512);
     setLicenceInfo (licence.check());
     licenceWatcher = std::make_unique<hz::LicenceWatcher> (licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo (i); });
@@ -133,6 +157,10 @@ bool AutoRollAudioProcessor::usesUpgradeSettings() const
             if (std::abs (p->getValue() - p->getDefaultValue()) > 1.0e-4f) return true;
     for (int s = 0; s < numSlots; ++s)
         if (sources[(size_t) s].builtin != 0 || sources[(size_t) s].path.isNotEmpty()) return true;
+    for (int s = 0; s < numSlots; ++s)   // 1.4: per-sound controls (MUTE / SOLO are free)
+        for (int k = 0; k < fxMute; ++k)
+            if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (fxId (s, k))))
+                if (std::abs (p->getValue() - p->getDefaultValue()) > 1.0e-4f) return true;
     return isEdited();   // 1.3: edited hits / markers
 }
 
@@ -229,7 +257,64 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     const char* lv[] = { "snareLevel", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
     for (int s = 0; s < numSlots; ++s) e.slotGain[(size_t) s] = juce::Decibels::decibelsToGain (param (lv[s]));
     e.output = juce::Decibels::decibelsToGain (param ("output"));
+    // 1.4 per-sound controls + MUTE / SOLO (solo is additive; any solo mutes the rest; mute beats solo)
+    bool anySolo = false;
+    for (int s = 0; s < numSlots; ++s) anySolo |= fxParams[(size_t) s][fxSolo]->load() > 0.5f;
+    for (int s = 0; s < numSlots; ++s)
+    {
+        const auto& v = fxParams[(size_t) s];
+        auto& fx = e.fx[(size_t) s];
+        fx.pan = std::round (v[fxPan]->load()) / 100.0f;
+        fx.filterType = juce::jlimit (0, 2, (int) std::lround (v[fxFilter]->load()));
+        fx.cutoff = juce::jlimit (20.0f, 20000.0f, v[fxCutoff]->load());
+        fx.filterBuild = v[fxFilterBuild]->load() > 0.5f;
+        fx.space = std::round (v[fxSpace]->load()) / 100.0f;
+        fx.tune = std::round (v[fxTune]->load() * 2.0f) * 0.5f;
+        fx.tuneBuild = v[fxTuneBuild]->load() > 0.5f;
+        fx.drive = std::round (v[fxDrive]->load()) / 100.0f;
+        const bool mute = v[fxMute]->load() > 0.5f, solo = v[fxSolo]->load() > 0.5f;
+        fx.audible = ! mute && (! anySolo || solo);
+    }
     return e;
+}
+
+juce::String AutoRollAudioProcessor::fxId (int slot, int k)
+{
+    return juce::String (slotParamPrefix (slot)) + fxSuffix[juce::jlimit (0, (int) numFx - 1, k)];
+}
+
+const char* AutoRollAudioProcessor::slotParamPrefix (int slot)
+{
+    static const char* const px[] = { "snare", "clap", "crash", "kick", "fill" };
+    return px[juce::jlimit (0, numSlots - 1, slot)];
+}
+
+bool AutoRollAudioProcessor::muteSolo (int slot, bool solo, MuteSoloMode mode)
+{
+    if (slot < 0 || slot >= numSlots) return false;
+    // one UNDO step per click, through the normal parameter path (the host sees it)
+    pushParamUndo (muteSoloParamIndices());
+    auto set = [this] (int s, int k, bool on) { setParam (fxId (s, k).toRawUTF8(), on ? 1.0f : 0.0f); };
+    const int k = solo ? fxSolo : fxMute;
+    const bool cur = fxParams[(size_t) slot][(size_t) k]->load() > 0.5f;
+    if (mode == msClearAll) for (int s = 0; s < numSlots; ++s) set (s, k, false);
+    else if (mode == msExclusive) for (int s = 0; s < numSlots; ++s) set (s, k, s == slot ? ! (cur && [&] { for (int o = 0; o < numSlots; ++o) if (o != slot && fxParams[(size_t) o][(size_t) k]->load() > 0.5f) return false; return true; }()) : false);
+    else set (slot, k, ! cur);
+    return true;
+}
+
+bool AutoRollAudioProcessor::isMuted (int slot) const { return fxParams[(size_t) slot][fxMute]->load() > 0.5f; }
+bool AutoRollAudioProcessor::isSoloed (int slot) const { return fxParams[(size_t) slot][fxSolo]->load() > 0.5f; }
+bool AutoRollAudioProcessor::isAudible (int slot) const { return rawSettings().fx[(size_t) slot].audible; }
+
+std::vector<int> AutoRollAudioProcessor::muteSoloParamIndices() const
+{
+    std::vector<int> v;
+    auto prms = getParameters();
+    for (int i = 0; i < prms.size(); ++i)
+        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prms[i]))
+            if (r->getParameterID().endsWith ("Mute") || r->getParameterID().endsWith ("Solo")) v.push_back (i);
+    return v;
 }
 
 EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
@@ -243,6 +328,8 @@ EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
         p.clap = false; p.crash = false; p.kick = kickOff; p.fill = fillNone; p.riser = 0.0f;
         p.voice = snare; p.kickRoll = false; p.crashBuild = 0;
     }
+    if (! ar::gate::soundFx (u))   // 1.4: per-sound controls are the upgrade; MUTE / SOLO stay (free)
+        for (auto& fx : e.fx) { const bool a = fx.audible; fx = SlotFx(); fx.audible = a; }
     return e;
 }
 
@@ -269,6 +356,16 @@ const Plan& AutoRollAudioProcessor::genPlan()
     return genPlanCache;
 }
 
+const Plan& AutoRollAudioProcessor::playPlan()
+{
+    const bool u = unlocked.load();
+    auto s = effectiveSettings (u);
+    s.plan.bpm = lastBpm.load(); s.plan.beatsPerBar = lastBpb.load();
+    build (s.plan, playPlanCache);
+    applyEdits (playPlanCache, ar::gate::edit (u) ? edits.get() : nullptr, true);
+    return playPlanCache;
+}
+
 // ── 1.3 NOTE EDITOR ──────────────────────────────────────────────────────────
 void AutoRollAudioProcessor::setEdits (EditsPtr e)
 {
@@ -284,22 +381,44 @@ AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureEdits (bool wit
 {
     UndoEntry u; u.edits = edits;
     if (withParams)
-        for (auto* prm : getParameters()) u.params.push_back (prm->getValue());
+    {
+        auto prms = getParameters();
+        for (int i = 0; i < prms.size(); ++i) u.params.push_back ({ i, prms[i]->getValue() });
+    }
     return u;
+}
+
+AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureParams (const std::vector<int>& which) const
+{
+    UndoEntry u; u.edits = edits;
+    auto prms = getParameters();
+    for (int i : which) if (i >= 0 && i < prms.size()) u.params.push_back ({ i, prms[i]->getValue() });
+    return u;
+}
+
+void AutoRollAudioProcessor::pushParamUndo (const std::vector<int>& which)
+{
+    undoStack.push_back (captureParams (which));
+    if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+    redoStack.clear();
 }
 
 void AutoRollAudioProcessor::restore (const UndoEntry& u)
 {
-    if (! u.params.empty())
-    {
-        auto prms = getParameters();
-        for (int i = 0; i < prms.size() && i < (int) u.params.size(); ++i)
-            if (std::abs (prms[i]->getValue() - u.params[(size_t) i]) > 1.0e-7f)
-            {
-                prms[i]->beginChangeGesture(); prms[i]->setValueNotifyingHost (u.params[(size_t) i]); prms[i]->endChangeGesture();
-            }
-    }
+    auto prms = getParameters();
+    for (auto& [i, v] : u.params)
+        if (i >= 0 && i < prms.size() && std::abs (prms[i]->getValue() - v) > 1.0e-7f)
+        {
+            prms[i]->beginChangeGesture(); prms[i]->setValueNotifyingHost (v); prms[i]->endChangeGesture();   // the host sees it
+        }
     setEdits (u.edits);
+}
+
+AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureLike (const UndoEntry& like) const
+{
+    std::vector<int> which;
+    for (auto& pv : like.params) which.push_back (pv.first);
+    return captureParams (which);
 }
 
 bool AutoRollAudioProcessor::edit (const std::function<bool (Edits&, const Plan&)>& op, bool undoable)
@@ -329,18 +448,18 @@ bool AutoRollAudioProcessor::resetEdits()
 
 bool AutoRollAudioProcessor::undoEdit()
 {
-    if (! canEdit() || undoStack.empty()) return false;
+    if (undoStack.empty() || (! canEdit() && undoStack.back().edits != edits)) return false;   // free: MUTE / SOLO undo
     auto u = undoStack.back(); undoStack.pop_back();
-    redoStack.push_back (captureEdits (! u.params.empty()));
+    redoStack.push_back (captureLike (u));
     restore (u);
     return true;
 }
 
 bool AutoRollAudioProcessor::redoEdit()
 {
-    if (! canEdit() || redoStack.empty()) return false;
+    if (redoStack.empty() || (! canEdit() && redoStack.back().edits != edits)) return false;
     auto r = redoStack.back(); redoStack.pop_back();
-    undoStack.push_back (captureEdits (! r.params.empty()));
+    undoStack.push_back (captureLike (r));
     restore (r);
     return true;
 }
@@ -716,16 +835,10 @@ juce::File AutoRollAudioProcessor::renderAudio (const juce::File& dir)
     const bool u = unlocked.load();
     if (! ar::gate::drag (u)) return {};
     dir.createDirectory();
-    const auto& plan = uiPlan();
+    const auto& plan = playPlan();
     const double rate = sr > 0 ? sr : 44100.0;
-    // 1.3: from the START marker; to the END marker if it's before the drop (cut there, 5 ms fade), else the drop bars
-    const bool cutEnd = plan.markTo < plan.len - 1.0e-9;
-    auto audio = renderOffline (rate, lastBpm.load(), plan.markFrom, cutEnd ? plan.markTo : plan.last, u);
-    if (cutEnd)
-    {
-        const int fo = juce::jmin (audio.getNumSamples(), (int) (rate * 0.005));
-        for (int c = 0; c < 2; ++c) audio.applyGainRamp (c, audio.getNumSamples() - fo, fo, 1.0f, 0.0f);
-    }
+    // 1.3.1: the (cropped) roll from its bar 1, the drop and 2 bars for the crash to ring
+    auto audio = renderOffline (rate, lastBpm.load(), plan.cropStart(), plan.last, u);
     auto f = dir.getChildFile (exportName() + ".wav").getNonexistentSibling();
     std::unique_ptr<juce::FileOutputStream> os (f.createOutputStream());
     if (os == nullptr) return {};
@@ -742,7 +855,7 @@ juce::File AutoRollAudioProcessor::renderMidi (const juce::File& dir)
     const bool u = unlocked.load();
     if (! ar::gate::drag (u)) return {};
     dir.createDirectory();
-    const auto& plan = uiPlan();
+    const auto& plan = playPlan();
     const int tpq = 960;
     juce::MidiMessageSequence seq;
     seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::round (60000000.0 / lastBpm.load())), 0);
@@ -752,7 +865,8 @@ juce::File AutoRollAudioProcessor::renderMidi (const juce::File& dir)
     const auto s = effectiveSettings (u);
     for (const auto& e : plan.events)
     {
-        if (e.ppq < 0.0 || e.ppq >= plan.last || ! plan.plays (e.ppq)) continue;   // 1.3: only between the markers
+        if (! s.fx[(size_t) e.slot].audible) continue;   // 1.4: MUTE / SOLO (what you hear is what you drag)
+        if (e.ppq < plan.cropStart() - 1.0e-9 || e.ppq >= plan.last) continue;   // 1.3.1: the crop (already moved onto the drop)
         int note = 38;
         switch (e.slot)
         {
@@ -764,7 +878,7 @@ juce::File AutoRollAudioProcessor::renderMidi (const juce::File& dir)
         }
         const float g = e.gain * s.slotGain[(size_t) e.slot];
         const auto vel = (juce::uint8) juce::jlimit (1, 127, (int) std::round (127.0 * std::sqrt (juce::jmin (1.0f, g))));
-        const double on = (e.ppq - plan.markFrom) * tpq;   // the drag starts at the START marker
+        const double on = (e.ppq - plan.cropStart()) * tpq;   // the drag starts at the crop's bar 1
         const double dur = (e.flags & evReverse) ? (plan.len - e.ppq) * tpq : tpq / 8.0;
         seq.addEvent (juce::MidiMessage::noteOn (10, note, vel), on);
         seq.addEvent (juce::MidiMessage::noteOff (10, note), on + dur);
@@ -817,6 +931,8 @@ void AutoRollAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         }
         state.appendChild (ev, nullptr);
     }
+    state.setProperty ("viewZoom", uiZoom, nullptr);         // 1.3.1: the editor's zoom (view only)
+    state.setProperty ("viewStart", uiViewStart, nullptr);
     state.setProperty ("version", JucePlugin_VersionString, nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, dest);
 }
@@ -841,6 +957,8 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
     }
     auto sounds = state.getChildWithName ("Sounds");
     state.removeChild (sounds, nullptr);
+    uiZoom = juce::jmax (1.0, (double) state.getProperty ("viewZoom", 1.0));
+    uiViewStart = juce::jmax (0.0, (double) state.getProperty ("viewStart", 0.0));
     auto editTree = state.getChildWithName ("Edits");
     state.removeChild (editTree, nullptr);
     apvts.replaceState (state);

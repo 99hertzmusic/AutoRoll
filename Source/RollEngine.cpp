@@ -68,7 +68,8 @@ void RollEngine::prepare (double sampleRate, int maxBlock)
 {
     sr = sampleRate > 0.0 ? sampleRate : 44100.0;
     maxBlockSize = juce::jmax (1, maxBlock);
-    bus.setSize (6, subBlock, false, true, false);
+    bus.setSize (10, subBlock, false, true, false);
+    slotBus.setSize (numSlots * 4, subBlock, false, true, false);
     reverb.setSampleRate (sr);
     juce::Reverb::Parameters rp; rp.roomSize = 0.82f; rp.damping = 0.42f; rp.wetLevel = 1.0f; rp.dryLevel = 0.0f; rp.width = 1.0f;
     reverb.setParameters (rp);
@@ -79,7 +80,10 @@ void RollEngine::reset()
 {
     for (auto& v : voices) { v.active = false; v.smp.reset(); }
     reverb.reset();
-    for (auto* f : { &hp[0], &hp[1], &sendHp[0], &sendHp[1], &riserBp[0], &riserBp[1], &lp[0], &lp[1] }) f->clear();
+    for (auto* f : { &hp[0], &hp[1], &sendHp[0], &sendHp[1], &riserBp[0], &riserBp[1], &lp[0], &lp[1], &hpX[0], &hpX[1], &lpX[0], &lpX[1] }) f->clear();
+    for (auto& a : slotF) for (auto& b : a) for (auto& f : b) f.clear();
+    for (int s = 0; s < numSlots; ++s) { cutSm[(size_t) s] = settings.fx[(size_t) s].cutoff; muteG[(size_t) s] = settings.fx[(size_t) s].audible ? 1.0f : 0.0f; chainOn[(size_t) s] = false; }
+    xsOn = false; freshMute = true;
     hpHz = 20.0f; lpHz = 20000.0f; sendG = 0.0f; riserG = 0.0f; riserF = 350.0f; gateG = 1.0f; outG = settings.output;
     gapCleared = false;
     lastSource = 0; haveExpected = false; anchorValid = false; anchorBase = 0;
@@ -138,7 +142,14 @@ void RollEngine::startVoice (const Event& e, int delay, double elapsed, const Sa
     const auto& buf = rev ? sp->reverse : sp->data;
     const int len = buf.getNumSamples();
     if (len < 4) return;
-    const double inc = sp->rate / sr * std::pow (2.0, (double) e.semis / 12.0);
+    const auto& fx = settings.fx[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
+    float semis = e.semis;
+    if (override == nullptr && fx.tune != 0.0f)
+    {
+        const double x = juce::jlimit (0.0, 1.0, plan.src (e.ppq) / juce::jmax (1.0e-9, plan.len));
+        semis += fx.tuneBuild ? (float) (fx.tune * x * x) : fx.tune;   // 1.4 TUNE (BUILD: rises to it)
+    }
+    const double inc = sp->rate / sr * std::pow (2.0, (double) semis / 12.0);
     // where in the source this sound is "now" (it may have started before this point, or start later)
     double src = 0.0;
     if (rev) src = len - (plan.len - e.ppq) * samplesPerQuarter() * inc;   // ends exactly on the drop
@@ -180,7 +191,7 @@ void RollEngine::startVoice (const Event& e, int delay, double elapsed, const Sa
     v.d[0] = buf.getReadPointer (0); v.d[1] = buf.getReadPointer (buf.getNumChannels() > 1 ? 1 : 0);
     v.len = len; v.pos = src; v.inc = inc;
     const float g = e.gain * settings.slotGain[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
-    const float pan = juce::jlimit (-0.85f, 0.85f, e.pan);
+    const float pan = juce::jlimit (-0.85f, 0.85f, override == nullptr ? e.pan + fx.pan : e.pan);   // 1.4 PAN on top of the roll's spread
     const float th = (pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
     v.gl = g * std::cos (th) * juce::MathConstants<float>::sqrt2;
     v.gr = g * std::sin (th) * juce::MathConstants<float>::sqrt2;
@@ -227,7 +238,7 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
     {
         if (lastSource == 1 || lastSource == 2) fadeAll ((int) (sr * 0.02));
         haveExpected = false;
-        if (source == 2) auditionPpq = plan.markFrom - curBpb;     // one bar before the roll (1.3: the START marker)
+        if (source == 2) auditionPpq = plan.cropStart() - curBpb;     // one bar before the roll (1.3.1: the crop's bar 1)
         if (source == 3) freePpq = 0.0;
         if (anchorBase != source && settings.trigger == midiNote) anchorValid = false;   // a note from the other clock
     }
@@ -242,8 +253,8 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
     double pos = source == 1 ? t.ppq : source == 2 ? auditionPpq : freePpq;
     const bool looping = source == 1 ? (t.looping && t.loopEnd > t.loopStart + 1.0e-6) : source == 2;
     // AUDITION loops the roll (1.3: between the markers) with a bar before it and the drop bars after it
-    const double ls = source == 1 ? t.loopStart : plan.markFrom - curBpb;
-    const double le = source == 1 ? t.loopEnd : (plan.markTo >= plan.len - 1.0e-9 ? plan.len + 2.0 * curBpb : plan.markTo + curBpb);
+    const double ls = source == 1 ? t.loopStart : plan.cropStart() - curBpb;
+    const double le = source == 1 ? t.loopEnd : plan.len + 2.0 * curBpb;
 
     double windowFrom = pos;
     bool restart = ! haveExpected && (source == 1 || source == 2);
@@ -275,7 +286,7 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
             {
                 double a = pos;
                 if (source == 1) { const double g = std::round (pos * 4.0) / 4.0; if (std::abs (g - pos) < 0.06) a = g; }   // a sloppy note snaps to the 1/16
-                anchorPpq = a; anchorValid = true; anchorBase = source;
+                anchorPpq = a - plan.cropStart(); anchorValid = true; anchorBase = source;   // the note = the (cropped) roll's bar 1
                 windowFrom = juce::jmin (windowFrom, a);
             }
         }
@@ -312,6 +323,19 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
     uiRel = known ? pos - anchorPpq : -1.0e9;
 }
 
+float RollEngine::slotCutoff (int slot, double rel) const
+{
+    const auto& fx = settings.fx[(size_t) slot];
+    const double c = juce::jlimit (20.0, 20000.0, (double) fx.cutoff);
+    if (! fx.filterBuild) return (float) c;
+    const double r = plan.src (rel);
+    const bool lowPass = fx.filterType == 1;
+    if (r >= plan.len) return lowPass ? 20000.0f : 20.0f;                       // after the drop: open / at rest
+    const double x = r <= 0.0 ? 0.0 : r / plan.len;
+    return lowPass ? (float) (c * std::pow (20000.0 / c, std::pow (x, 1.15)))   // opens up to the drop
+                   : (float) (20.0 * std::pow (c / 20.0, std::pow (x, 1.6)));   // rises to CUTOFF at the drop
+}
+
 void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, double windowFrom, bool)
 {
     const double qps = curBpm / 60.0 / sr;
@@ -328,7 +352,7 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
         }
         const double mid = ppq + 0.5 * m * qps - anchorPpq;
         tHp = plan.filterHz (mid); tLp = plan.lowPassHz (mid); tSend = plan.send (mid); tRiser = plan.riserLevel (mid); tRiserF = plan.riserHz (mid);
-        if (plan.markFrom > 1.0e-9 && ppq - anchorPpq < plan.markFrom) tRiser = 0.0f;   // 1.3: not a sample before the START marker
+        if (plan.trimmed() && ppq - anchorPpq < plan.cropStart()) tRiser = 0.0f;   // 1.3: not a sample before the crop
         tGate = plan.gate (mid);
     }
 
@@ -351,18 +375,51 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
     float* dl = bus.getWritePointer (2); float* dr = bus.getWritePointer (3);
     float* sl = bus.getWritePointer (4); float* srr = bus.getWritePointer (5);
 
+    // 1.4: per-sound chains + MUTE / SOLO ramps (untouched slots take the 1.3 path, bit for bit)
+    float mg0[numSlots], mg1[numSlots];
+    bool anyXs = false;
+    const double midRel = ppq + 0.5 * m * qps - anchorPpq;
+    for (int s = 0; s < numSlots; ++s)
+    {
+        const auto& fx = settings.fx[(size_t) s];
+        const float target = fx.audible ? 1.0f : 0.0f, step = (float) m / (float) (0.01 * sr);   // 10 ms
+        if (freshMute) muteG[(size_t) s] = target;   // a new start (or render) begins in the right state
+        mg0[s] = muteG[(size_t) s];
+        mg1[s] = muteG[(size_t) s] = target > mg0[s] ? juce::jmin (target, mg0[s] + step) : juce::jmax (target, mg0[s] - step);
+        const bool on = fx.chain();
+        if (on && ! chainOn[(size_t) s]) { for (auto& b : slotF[s]) for (auto& f : b) f.clear(); cutSm[(size_t) s] = slotCutoff (s, anchorValid ? midRel : 0.0); }
+        chainOn[(size_t) s] = on;
+        if (! on) continue;
+        if (fx.filterType != 0)
+        {
+            const float tc = slotCutoff (s, anchorValid ? midRel : 0.0);
+            cutSm[(size_t) s] = std::exp (std::log (cutSm[(size_t) s]) + (std::log (tc) - std::log (cutSm[(size_t) s])) * c);
+            for (auto& b : slotF[s]) for (auto& f : b) f.set (cutSm[(size_t) s], 0.707f, sr);
+        }
+        anyXs |= fx.space != 0.0f;
+        for (int k = 0; k < 4; ++k) slotBus.clear (s * 4 + k, 0, m);
+    }
+    freshMute = false;
+    float* xl = bus.getWritePointer (6); float* xr = bus.getWritePointer (7);
+    float* yl = bus.getWritePointer (8); float* yr = bus.getWritePointer (9);
+    if (anyXs) { bus.clear (6, 0, m); bus.clear (7, 0, m); bus.clear (8, 0, m); bus.clear (9, 0, m); }
+
     for (auto& v : voices)
     {
         if (! v.active) continue;
         if (v.delay >= m) { v.delay -= m; continue; }
         int i = v.delay; v.delay = 0;
+        const int vs = juce::jlimit (0, numSlots - 1, v.slot);
         float* ol = v.rollBus ? rl : dl; float* orr = v.rollBus ? rr : dr;
+        if (chainOn[(size_t) vs]) { ol = slotBus.getWritePointer ((vs * 2 + (v.rollBus ? 0 : 1)) * 2); orr = slotBus.getWritePointer ((vs * 2 + (v.rollBus ? 0 : 1)) * 2 + 1); }
+        const float ga = mg0[vs], gb = mg1[vs];
+        const bool ramp = ! (ga == 1.0f && gb == 1.0f);
         for (; i < m; ++i)
         {
             const int idx = (int) v.pos;
             if (idx >= v.len - 1) { v.active = false; break; }
             const float fr = (float) (v.pos - idx);
-            float env = 1.0f;
+            float env = ramp ? ga + (gb - ga) * ((float) i / (float) m) : 1.0f;
             if (v.fadeIn > 0) { env *= 1.0f - (float) v.fadeIn / (float) v.fadeInLen; --v.fadeIn; }
             if (v.fadeOut >= 0)
             {
@@ -384,6 +441,45 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
         if (! v.active) v.smp.reset();
     }
 
+    // 1.4: the per-sound chains (filter, drive) into the roll / drop buses (+ their SPACE sends)
+    for (int s = 0; s < numSlots; ++s)
+    {
+        if (! chainOn[(size_t) s]) continue;
+        const auto& fx = settings.fx[(size_t) s];
+        const float k = 1.0f + fx.drive * 5.0f;
+        for (int b = 0; b < 2; ++b)
+        {
+            float* cl = slotBus.getWritePointer ((s * 2 + b) * 2); float* cr = slotBus.getWritePointer ((s * 2 + b) * 2 + 1);
+            for (int i = 0; i < m; ++i)
+            {
+                float x[2] = { cl[i], cr[i] };
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    if (fx.filterType != 0)
+                    {
+                        float flp, fbp, fhp;
+                        slotF[s][b][ch].tick (x[ch], flp, fbp, fhp);
+                        x[ch] = fx.filterType == 1 ? flp : fhp;
+                    }
+                    if (fx.drive > 0.0f) x[ch] = std::tanh (k * x[ch]) / k * (1.0f + 0.5f * fx.drive);   // light: unity at low level
+                }
+                if (b == 0)
+                {
+                    rl[i] += x[0]; rr[i] += x[1];
+                    if (fx.space != 0.0f) { xl[i] += fx.space * x[0]; xr[i] += fx.space * x[1]; }
+                }
+                else
+                {
+                    dl[i] += x[0]; dr[i] += x[1];
+                    if (fx.space > 0.0f) { yl[i] += fx.space * 0.6f * x[0]; yr[i] += fx.space * 0.6f * x[1]; }
+                }
+            }
+        }
+    }
+    if (anyXs && ! xsOn) for (auto* f : { &hpX[0], &hpX[1], &lpX[0], &lpX[1] }) f->clear();
+    xsOn = anyXs;
+    if (anyXs) { for (int ch = 0; ch < 2; ++ch) { hpX[ch].set (hpHz, 0.707f, sr); if (lowPass) lpX[ch].set (lpHz, 0.707f, sr); } }
+
     // roll bus: high-pass sweep, reverb send
     for (int i = 0; i < m; ++i)
     {
@@ -395,8 +491,23 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
             this->lp[0].tick (rl[i], lp, bp, h); rl[i] = lp;
             this->lp[1].tick (rr[i], lp, bp, h); rr[i] = lp;
         }
-        sendHp[0].tick (rl[i] * sendG, lp, bp, h); sl[i] = h * 0.8f;
-        sendHp[1].tick (rr[i] * sendG, lp, bp, h); srr[i] = h * 0.8f;
+        if (! anyXs)
+        {
+            sendHp[0].tick (rl[i] * sendG, lp, bp, h); sl[i] = h * 0.8f;
+            sendHp[1].tick (rr[i] * sendG, lp, bp, h); srr[i] = h * 0.8f;
+        }
+        else
+        {
+            // SPACE per sound: the extra send goes through the same sweep (linear), so (1 + SPACE) x what it sent before
+            float xsw[2] = { xl[i], xr[i] };
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                hpX[ch].tick (xsw[ch], lp, bp, h); xsw[ch] = h;
+                if (lowPass) { lpX[ch].tick (xsw[ch], lp, bp, h); xsw[ch] = lp; }
+            }
+            sendHp[0].tick ((rl[i] + xsw[0]) * sendG + yl[i], lp, bp, h); sl[i] = h * 0.8f;
+            sendHp[1].tick ((rr[i] + xsw[1]) * sendG + yr[i], lp, bp, h); srr[i] = h * 0.8f;
+        }
     }
     reverb.processStereo (sl, srr, m);
 

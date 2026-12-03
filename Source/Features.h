@@ -1,6 +1,6 @@
 #pragma once
 #include <juce_core/juce_core.h>
-// AutoRoll 1.3: THE free / upgrade split.
+// AutoRoll 1.4: THE free / upgrade split.
 // Everything about what is free and what needs the upgrade lives in this file. To move a feature, flip its flag:
 // the processor (audio), the editor (padlocks), the drag-out and the tests all read it.
 //
@@ -13,6 +13,7 @@
 // markers) but can't change them; adding / moving / deleting hits, levels, SET STEP, the START / END markers, UNDO and
 // RESET are the upgrade. AutoChop has no free tier at all (its chop lane and slice markers need the licence), so this
 // matches it. Edits saved in a session stay there and play again after the upgrade (like every locked setting).
+// 1.4 (Sam): per-sound PAN / FILTER / SPACE / TUNE / DRIVE are the upgrade. MUTE / SOLO per lane are free (basic).
 // 1.2: FILTER's low-pass mode is part of the rises; the KICK ROLL / BUILD, its length and the 1/4 CRASHES are extras.
 // 1.1 (2 Dec 2026): free stays TECH HOUSE only. 9 new styles are all upgrade (more reasons to upgrade; the free
 // tech house roll is already the most-used genre for our audience).
@@ -31,7 +32,8 @@ namespace gate
     inline constexpr bool upgradeDrumFinder = true;   // DRUM FINDER: the browser + NEXT / PREV / SIMILAR through your folders
     inline constexpr bool upgradeDrag       = true;   // AUDIO + MIDI drag-out of the rendered roll
     inline constexpr bool upgradeSwing      = true;   // SWING (UK garage shuffle) + TRIPLETS
-    inline constexpr bool upgradeEdit       = true;   // 1.3 NOTE EDITOR: change hits, SET STEP, START / END markers
+    inline constexpr bool upgradeEdit       = true;   // 1.3 NOTE EDITOR: change hits, SET STEP, START / END markers (crop)
+    inline constexpr bool upgradeSoundFx    = true;   // 1.4 per-sound PAN, FILTER, SPACE, TUNE, DRIVE (MUTE / SOLO are free)
 
     inline bool style (int s, bool u)    { return u || s == 0 || ! upgradeStyles; }
     inline bool rise (bool u)            { return u || ! upgradeRise; }
@@ -41,6 +43,7 @@ namespace gate
     inline bool drag (bool u)            { return u || ! upgradeDrag; }
     inline bool swing (bool u)           { return u || ! upgradeSwing; }
     inline bool edit (bool u)            { return u || ! upgradeEdit; }
+    inline bool soundFx (bool u)         { return u || ! upgradeSoundFx; }
 }
 
 // The upgrade panel's list (keep in step with the flags above).
@@ -49,7 +52,7 @@ inline const char* const upgradeLines[] = {
     "Pitch rise, filter sweep, space, width, swing, triplets, clap layer + riser",
     "Kick roll near the drop, crashes on every beat, end fills (gap, flam, toms, reverse)",
     "DRUM FINDER: browse your own sample folders for every sound, plus SIMILAR",
-    "Edit every hit, change how it steps, trim it with markers, drag it out as audio or MIDI",
+    "Edit every hit, crop it, shape each sound (filter, pan, space, tune, drive), drag it out",
 };
 inline constexpr int numUpgradeLines = 5;
 inline const char* const freeLine = "Free forever: the tech house roll, built-in snare, length, rates and velocity";

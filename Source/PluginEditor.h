@@ -74,8 +74,25 @@ public:
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseMagnify (const juce::MouseEvent&, float scale) override;
     bool keyPressed (const juce::KeyPress&) override;
     void flash (const juce::String& text, bool warn = false);
+    void tick();                                          // the editor's timer: eased zoom + auto-scroll while dragging
+
+    // 1.3.1 ZOOM (a view setting: kept in the processor + session, not a sound parameter)
+    void setZoom (double zoom, double startQ, bool instant = true);   // zoom 1 = the whole roll; startQ = left edge
+    void fit();                                                       // the crop, or the whole roll
+    double zoomLevel() const { return zoomT; }
+    double maxZoom() const;
+    bool hitAt (juce::Point<float> p, int& slot, double& ppq);       // tests: what a click there would grab
+    float xOf (double ppq);                                           // tests: where a hit is drawn
+    float laneCentreY (int slot) { layout(); return laneR[(size_t) juce::jlimit (0, roll::numSlots - 1, slot)].getCentreY(); }
+    bool inView (float x) { layout(); return x >= xAt (from) && x <= lanesR.getRight(); }
+    static juce::String lengthText (double beats, double beatsPerBar);
+    // 1.4: each lane's label (click = select that sound) with its M / S keys
+    juce::Rectangle<float> muteRect (int slot) const { auto r = laneR[(size_t) slot]; return { r.getX() + 52.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f }; }
+    juce::Rectangle<float> soloRect (int slot) const { return muteRect (slot).translated (14.0f, 0.0f); }
 
     // selection (public for the snapshots / tests)
     std::vector<roll::HitKey> selected;
@@ -89,12 +106,19 @@ public:
     static juce::String rateName (int div);
 
 private:
-    enum Zone { none, lane, hit, ruler, markerStart, markerEnd, pillGrid, pillUndo, pillRedo, pillReset, pillRate };
+    enum Zone { none, lane, hit, ruler, markerStart, markerEnd, pillGrid, pillUndo, pillRedo, pillReset, pillRate, pillZoomIn, pillZoomOut, pillFit, laneLabel, laneMute, laneSolo };
     struct Hit { Zone zone = none; int slot = -1; double ppq = 0.0; int index = -1; };
     Hit hitTest (juce::Point<float>) const;
     void layout();                                   // geometry from the current plan
     double ppqAt (float x) const;
     float xAt (double ppq) const;
+    float dispX (double ppq) const;                  // a hit's x (the drop's hits sit on the drop, at END)
+    void dragTo (juce::Point<float> pos, juce::ModifierKeys mods);
+    void zoomAround (double factor, float x);
+    void clampView();
+    double fullSpan() const { return len + 0.5 * bpb; }
+    static constexpr float tabW = 38.0f;             // the START / END tabs
+    static constexpr float gutterW = 84.0f;          // lane names + M / S
     double snap (double ppq, double grid) const { return std::round (ppq / grid) * grid; }
     double gridQ() const;                            // the grid in quarter notes
     bool isSelected (int slot, double ppq) const;
@@ -107,7 +131,7 @@ private:
 
     AutoRollAudioProcessorEditor& ed;
     // geometry (from layout())
-    juce::Rectangle<float> inner, headR, toolsR, rulerR, lanesR, gridR, undoR, redoR, resetR;
+    juce::Rectangle<float> inner, headR, toolsR, rulerR, lanesR, gridR, undoR, redoR, resetR, fitR, zoomInR, zoomOutR;
     std::array<juce::Rectangle<float>, numRates> rateR;
     std::array<juce::Rectangle<float>, roll::numSlots> laneR;
     double from = 0.0, to = 32.0, len = 32.0, bpb = 4.0;
@@ -118,7 +142,11 @@ private:
     bool gesturePushed = false;
     double pressPpq = 0.0, movedBy = 0.0;
     float lastY = 0.0f, levelShown = 0.0f;
-    juce::Point<float> boxA, boxB;
+    juce::Point<float> boxB, lastDragPos;
+    juce::ModifierKeys lastDragMods;
+    double boxAT = 0.0, pressTimeQ = 0.0;   // the box's first corner / where the press was, in time (survives scrolling)
+    float boxAY = 0.0f;
+    double zoom = 1.0, zoomT = 1.0, viewStart = 0.0, viewStartT = 0.0;   // shown / target (eased)
     juce::String flashText; bool flashWarn = false; double flashUntil = 0.0;
     std::vector<roll::EditHit> scratch;
 };
@@ -176,18 +204,34 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    void mouseEnter (const juce::MouseEvent&) override { hot = true; repaint(); }
+    void mouseExit (const juce::MouseEvent&) override { hot = false; repaint(); }
     bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
     void filesDropped (const juce::StringArray& files, int, int) override;
     // a sound dragged out of DRUM FINDER's list ("adfile:<path>")
     bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("adfile:"); }
     void itemDropped (const SourceDetails& d) override { filesDropped ({ d.description.toString().fromFirstOccurrenceOf ("adfile:", false, false) }, 0, 0); }
     void refresh();
-    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" };   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
+    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" }, muteKey { "M" }, soloKey { "S" };   // 1.4: M / S   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
     LockSlider level;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt;
     const int slot;
+    juce::Rectangle<float> screenRect() const { return { 6.0f, 52.0f, (float) getWidth() - 12.0f, 50.0f }; }
 private:
     AutoRollAudioProcessorEditor& ed;
+    bool hot = false;
+};
+
+// 1.4 PER-SOUND controls for one slot (the editor shows the selected slot's set in the SOUND strip):
+// FILTER type (OFF / LP / HP) + BUILD, CUTOFF, PAN, SPACE, TUNE + BUILD, DRIVE. Upgrade (Features.h soundFx).
+struct SoundControls
+{
+    juce::TextButton filterKey, filterBuildKey { "BUILD" }, tuneBuildKey { "BUILD" };
+    LockSlider cutoff, pan, space, tune, drive;
+    std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>> atts;
+    std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>> batts;
+    LockSlider* knobs[5] { &cutoff, &pan, &space, &tune, &drive };
 };
 
 class AutoRollAudioProcessorEditor final : public juce::AudioProcessorEditor, public juce::DragAndDropContainer, public juce::TooltipClient,
@@ -235,6 +279,10 @@ private:
     juce::Rectangle<int> styleArea, barArea;
     Timeline timeline;
     juce::OwnedArray<SlotStrip> strips;
+    std::array<std::unique_ptr<SoundControls>, roll::numSlots> sound;   // 1.4
+    void buildSoundControls();
+    void showSoundControls();
+    juce::Rectangle<int> soundArea;
     StyleBrowser browser { *this };
     ProPanel proPanel;
     FinderOverlay finderOverlay;

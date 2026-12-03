@@ -335,6 +335,17 @@ void pill (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& t, b
 float levelOf (float gain) { return juce::jlimit (0.0f, 1.0f, 1.0f + juce::Decibels::gainToDecibels (gain, -30.0f) / 30.0f); }
 }
 
+juce::String Timeline::lengthText (double beats, double bpb)
+{
+    // "5 bars", "1 bar", "4 bars 2 beats", "3 beats"
+    const int totalBeats = (int) std::lround (beats);
+    const int bars = (int) std::floor ((totalBeats + 1.0e-6) / bpb), rest = totalBeats - (int) std::lround (bars * bpb);
+    juce::String t;
+    if (bars > 0) t << bars << (bars == 1 ? " bar" : " bars");
+    if (rest > 0) t << (t.isEmpty() ? "" : " ") << rest << (rest == 1 ? " beat" : " beats");
+    return t.isEmpty() ? juce::String ("0 beats") : t;
+}
+
 juce::String Timeline::rateName (int div)
 {
     switch (div)
@@ -344,7 +355,12 @@ juce::String Timeline::rateName (int div)
     }
 }
 
-Timeline::Timeline (AutoRollAudioProcessorEditor& e) : ed (e) { setWantsKeyboardFocus (true); }
+Timeline::Timeline (AutoRollAudioProcessorEditor& e) : ed (e)
+{
+    setWantsKeyboardFocus (true);
+    zoom = zoomT = juce::jmax (1.0, ed.proc.uiZoom);            // the zoom you left it at
+    viewStart = viewStartT = juce::jmax (0.0, ed.proc.uiViewStart);
+}
 
 bool Timeline::locked() const { return ! ed.proc.canEdit(); }
 void Timeline::openPro() { ed.openPro ("EDITING THE NOTES IS IN THE UPGRADE"); }
@@ -361,16 +377,24 @@ void Timeline::layout()
 {
     const auto& plan = ed.proc.uiPlan();
     len = plan.len; bpb = plan.s.beatsPerBar;
-    from = 0.0; to = len + 0.5 * bpb;
+    // 1.3.1 ZOOM: the view is a window onto the whole roll (+ half a bar after the drop)
+    const double full = fullSpan();
+    zoom = juce::jlimit (1.0, maxZoom(), zoom);
+    const double span = full / zoom;
+    viewStart = juce::jlimit (0.0, juce::jmax (0.0, full - span), viewStart);
+    from = viewStart; to = from + span;
     inner = getLocalBounds().toFloat().reduced (16.0f, 10.0f);
     headR = inner.withHeight (16.0f);
     toolsR = inner.withTrimmedTop (19.0f).withHeight (14.0f);
-    rulerR = inner.withTrimmedTop (36.0f).withHeight (13.0f).withTrimmedLeft (54.0f);
+    rulerR = inner.withTrimmedTop (36.0f).withHeight (13.0f).withTrimmedLeft (gutterW);
     lanesR = inner.withTrimmedTop (51.0f);
     resetR = { headR.getRight() - 56.0f, headR.getY(), 56.0f, 16.0f };
     redoR = resetR.translated (-52.0f, 0.0f).withWidth (48.0f);
     undoR = redoR.translated (-52.0f, 0.0f);
     gridR = { undoR.getX() - 86.0f, headR.getY(), 82.0f, 16.0f };
+    fitR = { gridR.getX() - 46.0f, headR.getY(), 40.0f, 16.0f };
+    zoomInR = { fitR.getX() - 28.0f, headR.getY(), 24.0f, 16.0f };
+    zoomOutR = { zoomInR.getX() - 28.0f, headR.getY(), 24.0f, 16.0f };
     // the roll lane is twice as tall as the others
     const int rollSlot = rollVoice (plan.s);
     float unit = lanesR.getHeight() / (float) (numSlots + 1), y = lanesR.getY();
@@ -390,13 +414,13 @@ void Timeline::layout()
 
 float Timeline::xAt (double ppq) const
 {
-    const float x0 = lanesR.getX() + 54.0f, w = lanesR.getRight() - x0;
+    const float x0 = lanesR.getX() + gutterW, w = lanesR.getRight() - x0;
     return x0 + (float) ((ppq - from) / juce::jmax (1.0e-9, to - from)) * w;
 }
 
 double Timeline::ppqAt (float x) const
 {
-    const float x0 = lanesR.getX() + 54.0f, w = lanesR.getRight() - x0;
+    const float x0 = lanesR.getX() + gutterW, w = lanesR.getRight() - x0;
     return from + (double) (x - x0) / juce::jmax (1.0f, w) * (to - from);
 }
 
@@ -405,6 +429,113 @@ int Timeline::laneAt (float y) const
     for (int s = 0; s < numSlots; ++s) if (y >= laneR[(size_t) s].getY() && y < laneR[(size_t) s].getBottom()) return s;
     return -1;
 }
+
+float Timeline::dispX (double ppq) const
+{
+    // the drop's hits are drawn on the drop, which is at the END marker (the crop plays into it)
+    const auto& plan = ed.proc.uiPlan();
+    return xAt (ppq >= plan.len - 1.0e-9 ? plan.markTo + (ppq - plan.len) : ppq);
+}
+
+double Timeline::maxZoom() const { return juce::jmax (1.0, fullSpan() / 2.0); }   // down to 2 beats across the screen
+
+void Timeline::clampView()
+{
+    zoomT = juce::jlimit (1.0, maxZoom(), zoomT);
+    const double span = fullSpan() / zoomT;
+    viewStartT = juce::jlimit (0.0, juce::jmax (0.0, fullSpan() - span), viewStartT);
+}
+
+void Timeline::setZoom (double z, double startQ, bool instant)
+{
+    layout();
+    zoomT = z; viewStartT = startQ;
+    clampView();
+    if (instant) { zoom = zoomT; viewStart = viewStartT; }
+    ed.proc.uiZoom = zoomT; ed.proc.uiViewStart = viewStartT;
+    repaint();
+}
+
+void Timeline::zoomAround (double factor, float x)
+{
+    layout();
+    const double t = ppqAt (x);
+    const float x0 = xAt (from), w = lanesR.getRight() - x0;
+    const double frac = juce::jlimit (0.0, 1.0, (double) ((x - x0) / juce::jmax (1.0f, w)));
+    const double z = juce::jlimit (1.0, maxZoom(), zoomT * factor);
+    setZoom (z, t - frac * fullSpan() / z, false);
+}
+
+void Timeline::fit()
+{
+    layout();
+    const auto& plan = ed.proc.uiPlan();
+    const bool atCrop = std::abs (zoomT - fullSpan() / (plan.cropLen() + 0.75 * bpb)) < 1.0e-3;
+    if (plan.trimmed() && ! atCrop) setZoom (fullSpan() / (plan.cropLen() + 0.75 * bpb), plan.markFrom - 0.25 * bpb, false);   // the crop
+    else setZoom (1.0, 0.0, false);                                                                                      // the whole roll
+}
+
+void Timeline::tick()
+{
+    bool moved = false;
+    if (std::abs (std::log (zoomT / zoom)) > 1.0e-4 || std::abs (viewStartT - viewStart) > 1.0e-5)
+    {
+        zoom = std::exp (std::log (zoom) + (std::log (zoomT) - std::log (zoom)) * 0.35);   // eased, ~150 ms
+        viewStart += (viewStartT - viewStart) * 0.35;
+        if (std::abs (std::log (zoomT / zoom)) < 2.0e-3 && std::abs (viewStartT - viewStart) < 1.0e-3) { zoom = zoomT; viewStart = viewStartT; }
+        moved = true;
+    }
+    // auto-scroll while dragging a hit, a marker or a box past the edge
+    if ((drag == dragMove || drag == dragMarker || drag == dragBox) && zoomT > 1.0001)
+    {
+        layout();
+        const float x0 = xAt (from), x1 = lanesR.getRight();
+        const double span = to - from;
+        double d = 0.0;
+        if (lastDragPos.x < x0 + 14.0f) d = -span * 0.04 * juce::jlimit (0.2, 2.0, (double) (x0 + 14.0f - lastDragPos.x) / 14.0);
+        if (lastDragPos.x > x1 - 14.0f) d = span * 0.04 * juce::jlimit (0.2, 2.0, (double) (lastDragPos.x - (x1 - 14.0f)) / 14.0);
+        if (d != 0.0)
+        {
+            viewStartT += d; clampView(); viewStart = viewStartT;
+            ed.proc.uiViewStart = viewStartT;
+            dragTo (lastDragPos, lastDragMods);
+            moved = true;
+        }
+    }
+    if (moved) repaint();
+}
+
+void Timeline::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+{
+    if (e.mods.isCommandDown())   // CMD + scroll: zoom around the mouse
+    {
+        zoomAround (std::exp ((double) (w.deltaY != 0.0f ? w.deltaY : w.deltaX) * 1.6), e.position.x);
+        return;
+    }
+    if (zoomT > 1.0001)   // zoomed: scroll / SHIFT + scroll pans
+    {
+        layout();
+        const float d = std::abs (w.deltaX) > std::abs (w.deltaY) ? w.deltaX : w.deltaY;
+        viewStartT -= (double) d * (to - from) * 0.6;
+        clampView();
+        ed.proc.uiViewStart = viewStartT;
+        repaint();
+        return;
+    }
+    juce::Component::mouseWheelMove (e, w);
+}
+
+void Timeline::mouseMagnify (const juce::MouseEvent& e, float scale) { zoomAround ((double) scale, e.position.x); }
+
+bool Timeline::hitAt (juce::Point<float> p, int& slot, double& ppq)
+{
+    layout();
+    const auto h = hitTest (p);
+    slot = h.slot; ppq = h.ppq;
+    return h.zone == hit;
+}
+
+float Timeline::xOf (double ppq) { layout(); return dispX (ppq); }
 
 bool Timeline::isSelected (int slot, double ppq) const
 {
@@ -425,6 +556,9 @@ Timeline::Hit Timeline::hitTest (juce::Point<float> pt) const
 {
     Hit h;
     if (gridR.contains (pt)) { h.zone = pillGrid; return h; }
+    if (zoomOutR.contains (pt)) { h.zone = pillZoomOut; return h; }
+    if (zoomInR.contains (pt)) { h.zone = pillZoomIn; return h; }
+    if (fitR.contains (pt)) { h.zone = pillFit; return h; }
     if (undoR.contains (pt)) { h.zone = pillUndo; return h; }
     if (redoR.contains (pt)) { h.zone = pillRedo; return h; }
     if (resetR.contains (pt)) { h.zone = pillReset; return h; }
@@ -432,20 +566,27 @@ Timeline::Hit Timeline::hitTest (juce::Point<float> pt) const
     const auto& plan = ed.proc.uiPlan();
     if (rulerR.expanded (0.0f, 3.0f).contains (pt))
     {
+        // the START / END tabs (and 8 px either side of their lines) are the grab areas
         const float xs = xAt (plan.markFrom), xe = xAt (plan.markTo);
-        if (std::abs (pt.x - xe) <= 7.0f) { h.zone = markerEnd; return h; }
-        if (std::abs (pt.x - xs) <= 7.0f) { h.zone = markerStart; return h; }
+        if (pt.x >= xe - tabW - 2.0f && pt.x <= xe + 8.0f) { h.zone = markerEnd; return h; }
+        if (pt.x >= xs - 8.0f && pt.x <= xs + tabW + 2.0f) { h.zone = markerStart; return h; }
         h.zone = ruler; h.ppq = ppqAt (pt.x);
         return h;
     }
     const int slot = laneAt (pt.y);
+    if (slot >= 0 && pt.x < lanesR.getX() + gutterW)   // 1.4: the lane's label, M, S
+    {
+        h.slot = slot;
+        h.zone = muteRect (slot).expanded (1.5f).contains (pt) ? laneMute : soloRect (slot).expanded (1.5f).contains (pt) ? laneSolo : laneLabel;
+        return h;
+    }
     if (slot < 0 || pt.x < xAt (from) - 4.0f) return h;
     h.slot = slot; h.ppq = juce::jlimit (0.0, len, ppqAt (pt.x));
     float best = 5.0f;
     for (auto& e : plan.events)
     {
         if (e.slot != slot) continue;
-        const float d = std::abs (xAt (e.ppq) - pt.x);
+        const float d = std::abs (dispX (e.ppq) - pt.x);
         if (d <= best) { best = d; h.zone = hit; h.ppq = e.ppq; }
     }
     if (h.zone != hit) h.zone = lane;
@@ -498,11 +639,26 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
     drag = dragNone; gesturePushed = false; movedBy = 0.0;
     auto& proc = ed.proc;
     const bool right = e.mods.isPopupMenu();
-    const bool needsEdit = press.zone != none && press.zone != pillGrid;
+    const bool needsEdit = press.zone != none && press.zone != pillGrid && press.zone != pillZoomIn && press.zone != pillZoomOut && press.zone != pillFit
+                           && press.zone != laneLabel && press.zone != laneMute && press.zone != laneSolo;   // M / S and picking a sound are free
+    pressTimeQ = ppqAt (e.position.x); lastDragPos = e.position; lastDragMods = e.mods;
     if (needsEdit && locked()) { openPro(); press = {}; return; }
     switch (press.zone)
     {
         case pillGrid: showGridMenu(); break;
+        case pillZoomIn:  zoomAround (1.6, (xAt (from) + lanesR.getRight()) * 0.5f); break;
+        case pillZoomOut: zoomAround (1.0 / 1.6, (xAt (from) + lanesR.getRight()) * 0.5f); break;
+        case pillFit: fit(); break;
+        case laneLabel: ed.selectSlot (press.slot); if (! proc.getEngine().uiActive.load()) proc.previewSlot (press.slot); press = {}; break;
+        case laneMute: case laneSolo:
+        {
+            // DAW rules: ALT-click = exclusive, CMD-click = clear all; one UNDO step per click
+            const auto mode = e.mods.isAltDown() ? AutoRollAudioProcessor::msExclusive : e.mods.isCommandDown() ? AutoRollAudioProcessor::msClearAll : AutoRollAudioProcessor::msToggle;
+            proc.muteSolo (press.slot, press.zone == laneSolo, mode);
+            ed.refreshAll();
+            press = {};
+            break;
+        }
         case pillUndo: if (proc.undoEdit()) { selected.clear(); message ("UNDONE"); } else message ("NOTHING TO UNDO", true); ed.refreshAll(); break;
         case pillRedo: if (proc.redoEdit()) { selected.clear(); message ("REDONE"); } else message ("NOTHING TO REDO", true); ed.refreshAll(); break;
         case pillReset:
@@ -525,8 +681,9 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
         case ruler:
         {
             // click a bar: select that bar of the roll (then pick a STEP)
-            const double b0 = std::floor (juce::jlimit (0.0, len - 1.0e-6, press.ppq) / bpb) * bpb;
-            selectRange (1u << rollVoice (proc.uiPlan().s), b0, juce::jmin (len, b0 + bpb));
+            const auto& pl = proc.uiPlan();   // bars count from the START marker (its bar 1)
+            const double b0 = pl.markFrom + std::floor ((juce::jlimit (0.0, len - 1.0e-6, press.ppq) - pl.markFrom) / bpb) * bpb;
+            selectRange (1u << rollVoice (pl.s), juce::jmax (0.0, b0), juce::jmin (len, b0 + bpb));
             break;
         }
         case hit:
@@ -590,7 +747,7 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
                 break;
             }
             drag = dragPending;
-            boxA = boxB = e.position;
+            boxAT = pressTimeQ; boxAY = e.position.y; boxB = e.position;
             break;
         case none: clearSelection(); break;
         default: break;
@@ -600,7 +757,7 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
 
 void Timeline::mouseDrag (const juce::MouseEvent& e)
 {
-    auto& proc = ed.proc;
+    lastDragPos = e.position; lastDragMods = e.mods;
     if (drag == dragPending)
     {
         if (e.getDistanceFromDragStart() < 3) return;
@@ -611,10 +768,17 @@ void Timeline::mouseDrag (const juce::MouseEvent& e)
         }
         else if (press.zone == lane) drag = dragBox;
     }
+    dragTo (e.position, e.mods);
+}
+
+void Timeline::dragTo (juce::Point<float> pos, juce::ModifierKeys mods)
+{
+    auto& proc = ed.proc;
+    layout();
     if (drag == dragMove && ! selected.empty())
     {
-        double target = pressPpq + (ppqAt (e.position.x) - ppqAt (e.mouseDownPosition.x));
-        if (! e.mods.isShiftDown()) target = snap (target, gridQ());   // SHIFT: off the grid
+        double target = pressPpq + (ppqAt (pos.x) - pressTimeQ);
+        if (! mods.isShiftDown()) target = snap (target, gridQ());   // SHIFT: off the grid
         const double delta = (target - pressPpq) - movedBy;
         if (std::abs (delta) > 1.0e-9)
         {
@@ -630,20 +794,20 @@ void Timeline::mouseDrag (const juce::MouseEvent& e)
     }
     else if (drag == dragLevel && ! selected.empty())
     {
-        const float dDb = (lastY - e.position.y) * 0.25f;   // 0.25 dB a pixel: the whole range in 120 px
-        lastY = e.position.y;
+        const float dDb = (lastY - pos.y) * 0.25f;   // 0.25 dB a pixel: the whole range in 120 px
+        lastY = pos.y;
         auto keys = selected;
         if (std::abs (dDb) > 1.0e-4f && proc.edit ([keys, dDb] (Edits& x, const Plan& g) { return changeLevel (x, g, keys, dDb); }, ! gesturePushed))
             gesturePushed = true;
     }
     else if (drag == dragBox)
     {
-        boxB = e.position;
-        const auto box = juce::Rectangle<float> (boxA, boxB);
+        boxB = pos;
+        const auto box = juce::Rectangle<float> (juce::Point<float> (xAt (boxAT), boxAY), boxB);
         unsigned lanes = 0;
         for (int s = 0; s < numSlots; ++s) if (laneR[(size_t) s].intersects (box) || laneR[(size_t) s].contains (box.getCentre())) lanes |= 1u << s;
         double a = juce::jlimit (0.0, len, ppqAt (box.getX())), b = juce::jlimit (0.0, len, ppqAt (box.getRight()));
-        if (! e.mods.isShiftDown()) { a = snap (a, gridQ()); b = snap (b, gridQ()); }
+        if (! mods.isShiftDown()) { a = snap (a, gridQ()); b = snap (b, gridQ()); }
         if (b >= len - gridQ() * 0.5) b = len + 1.0e-3;   // to the drop: the drop hits too
         if (b - a > 1.0e-6) selectRange (lanes, a, b);
         else { selected.clear(); selFrom = selTo = -1.0; }
@@ -651,8 +815,8 @@ void Timeline::mouseDrag (const juce::MouseEvent& e)
     else if (drag == dragMarker)
     {
         const auto& plan = proc.uiPlan();
-        double t = juce::jlimit (0.0, len, ppqAt (e.position.x));
-        const double q = e.mods.isCommandDown() ? gridQ() : e.mods.isShiftDown() ? 1.0 : bpb;   // bars; SHIFT beats; CMD the grid
+        double t = juce::jlimit (0.0, len, ppqAt (pos.x));
+        const double q = mods.isCommandDown() ? gridQ() : mods.isShiftDown() ? 1.0 : bpb;   // bars; SHIFT beats; CMD the grid
         t = snap (t, q);
         const bool isStart = press.zone == markerStart;
         const double a = isStart ? t : plan.markFrom, b = isStart ? plan.markTo : t;
@@ -680,7 +844,7 @@ void Timeline::mouseUp (const juce::MouseEvent& e)
     if (drag == dragMarker && gesturePushed)
     {
         const auto& plan = proc.uiPlan();
-        message (plan.trimmed() ? "PLAYS " + juce::String (plan.markTo - plan.markFrom, 2).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " BEATS BETWEEN THE MARKERS"
+        message (plan.trimmed() ? "CROPPED TO " + lengthText (plan.cropLen(), bpb).toUpperCase() + ": IT PLAYS INTO THE DROP. DRAG BACK TO GET THE REST BACK"
                                 : juce::String ("THE WHOLE BUILD PLAYS"));
     }
     drag = dragNone; press = {};
@@ -701,7 +865,7 @@ void Timeline::mouseDoubleClick (const juce::MouseEvent& e)
     }
     else if (h.zone == ruler || h.zone == markerStart || h.zone == markerEnd)
     {
-        if (proc.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); })) message ("MARKERS RESET: THE WHOLE BUILD PLAYS");
+        if (proc.edit ([] (Edits& x, const Plan& g) { return setMarkers (x, g.len, 0.0, g.len); })) message ("CROP UNDONE: THE WHOLE BUILD PLAYS");
         clearSelection();
     }
     repaint();
@@ -762,7 +926,7 @@ void Timeline::paint (juce::Graphics& g)
     const auto* edits = proc.canEdit() ? proc.currentEdits() : nullptr;
     const bool edited = edits != nullptr && edits->any();
     const bool isLocked = locked();
-    const float gx0 = xAt (0.0), gx1 = lanesR.getRight();
+    const float gx0 = lanesR.getX() + gutterW, gx1 = lanesR.getRight();   // the view (zoomed or not)
     const float laneTop = lanesR.getY(), laneBot = lanesR.getBottom();
     auto& eng = proc.getEngine();
     const bool live = eng.uiActive.load();
@@ -773,7 +937,9 @@ void Timeline::paint (juce::Graphics& g)
         const char* rn[] = { "1/2", "1/4", "1/8", "1/16", "1/32", "1/64" };
         auto rname = [&] (int div, bool trip) { for (int i = 0, d = 2; i < 6; ++i, d *= 2) if (d == div) return juce::String (rn[i]) + (trip && div >= 8 ? "T" : ""); return juce::String ("?"); };
         const int endDiv = juce::jmax (plan.s.startDiv, plan.s.endDiv);
-        juce::String head = "ROLL " + juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " BAR  " : " BARS  ")
+        const juce::String lenText = plan.trimmed() ? lengthText (plan.cropLen(), bpb).toUpperCase() + " (CROP OF " + juce::String (plan.s.lengthBars) + ")  "
+                                                    : juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " BAR  " : " BARS  ");
+        juce::String head = "ROLL " + lenText
                           + rname (plan.s.startDiv, plan.s.triplet == tripletAll) + " > " + rname (endDiv, plan.s.triplet != tripletOff)
                           + (plan.s.curveType == smooth ? "  SMOOTH  " : "  STEPS  ") + juce::String (plan.rollHits) + " HITS"
                           + (plan.s.voice == clap ? "  ON CLAP" : plan.s.voice == fill ? "  ON PERC" : "");
@@ -787,7 +953,10 @@ void Timeline::paint (juce::Graphics& g)
             g.setFont (Fonts::led (12.0f, 0.12f));
             glowText (g, "EDITED", headR.withX (headR.getX() + hw + 14.0f).withWidth (70.0f), juce::Justification::centredLeft, Pal::accent);
         }
-        if (isLocked) padlock (g, { gridR.getX() - 16.0f, headR.getY() + 2.0f, 9.0f, 12.0f }, Pal::silkLo);
+        if (isLocked) padlock (g, { zoomOutR.getX() - 16.0f, headR.getY() + 2.0f, 9.0f, 12.0f }, Pal::silkLo);
+        pill (g, zoomOutR, "-", hover.zone == pillZoomOut, zoomT > 1.0001);
+        pill (g, zoomInR, "+", hover.zone == pillZoomIn, zoomT < maxZoom() - 1.0e-3);
+        pill (g, fitR, "FIT", hover.zone == pillFit, true, zoomT > 1.0001);
         pill (g, gridR, "GRID " + rateName (proc.uiGrid), hover.zone == pillGrid);
         pill (g, undoR, "UNDO", hover.zone == pillUndo, ! isLocked && proc.canUndoEdit());
         pill (g, redoR, "REDO", hover.zone == pillRedo, ! isLocked && proc.canRedoEdit());
@@ -828,8 +997,13 @@ void Timeline::paint (juce::Graphics& g)
                 case lane:   right = isLocked ? "EDITING IS IN THE UPGRADE" : "CLICK: ADD A " + sn + "   DRAG: SELECT A STRETCH"; break;
                 case hit:    right = isLocked ? "EDITING IS IN THE UPGRADE" : "DRAG: MOVE   UP / DOWN: LEVEL   DOUBLE-CLICK: REMOVE"; break;
                 case ruler:  right = "CLICK: SELECT THE BAR   DOUBLE-CLICK: RESET THE MARKERS"; break;
-                case markerStart: right = "DRAG: WHERE IT STARTS (SHIFT: BEATS)"; break;
-                case markerEnd:   right = "DRAG: WHERE IT ENDS (SHIFT: BEATS)"; break;
+                case markerStart: right = "DRAG: CROP THE START (IT BECOMES BAR 1)   SHIFT: BEATS   DOUBLE-CLICK: UNDO THE CROP"; break;
+                case markerEnd:   right = "DRAG: CROP THE END (IT PLAYS INTO THE DROP)   SHIFT: BEATS"; break;
+                case pillZoomIn: case pillZoomOut: right = "ZOOM (OR CMD + SCROLL / PINCH)"; break;
+                case laneLabel: right = "CLICK: EDIT THIS SOUND (BELOW)"; break;
+                case laneMute: right = "MUTE   CMD-CLICK: UNMUTE ALL"; break;
+                case laneSolo: right = "SOLO (ADDS UP)   ALT-CLICK: ONLY THIS   CMD-CLICK: CLEAR"; break;
+                case pillFit: right = plan.trimmed() ? "FIT THE CROP / THE WHOLE ROLL" : "SHOW THE WHOLE ROLL"; break;
                 case pillGrid: right = "WHERE NEW HITS LAND"; break;
                 case pillReset: right = "BACK TO THE STYLE"; break;
                 case pillRate: right = "RE-FILL THE STRETCH AT " + rateName (rateDiv (hover.index)); break;
@@ -848,51 +1022,74 @@ void Timeline::paint (juce::Graphics& g)
         }
     }
 
-    // ── lanes: backgrounds + names
+    // ── lanes: backgrounds + names, M / S (1.4), the selected sound lit, muted lanes dim
+    const int selSlot = proc.selectedSlot.load();
+    const auto es = proc.effectiveSettings (proc.unlocked.load());
+    auto keyBox = [&] (juce::Rectangle<float> kr, const char* t, bool on, juce::Colour onC, bool hot)
+    {
+        g.setColour (on ? onC : juce::Colours::white.withAlpha (hot ? 0.16f : 0.07f));
+        g.fillRoundedRectangle (kr, 2.5f);
+        g.setColour (on ? Pal::screen : Pal::silkMid);
+        g.setFont (Fonts::led (9.0f, 0.0f));
+        g.drawText (t, kr, juce::Justification::centred, false);
+    };
     for (int s : laneOrder)
     {
         const auto lr = laneR[(size_t) s];
-        g.setColour (juce::Colours::white.withAlpha (s == rollSlot ? 0.035f : 0.018f));
+        const bool audible = es.fx[(size_t) s].audible;
+        g.setColour (s == selSlot ? Pal::accent.withAlpha (0.06f) : juce::Colours::white.withAlpha (s == rollSlot ? 0.035f : 0.018f));
         g.fillRect (lr.withLeft (gx0).reduced (0.0f, 0.5f));
+        if (s == selSlot) { g.setColour (Pal::accent.withAlpha (0.8f)); g.fillRect (lr.getX() - 6.0f, lr.getY() + 2.0f, 2.0f, lr.getHeight() - 4.0f); }
         const bool laneEdited = edits != nullptr && edits->edited[(size_t) s];
         g.setFont (Fonts::led (s == rollSlot ? 10.5f : 9.5f, 0.06f));
-        g.setColour (slotColour (s, rollSlot).withAlpha (hover.slot == s ? 1.0f : 0.75f));
-        g.drawText (laneNames[s], juce::Rectangle<float> (lr.getX(), lr.getY(), 50.0f, juce::jmin (lr.getHeight(), 14.0f)).withY (lr.getCentreY() - 7.0f), juce::Justification::centredLeft);
-        if (laneEdited)
-        {
-            g.setColour (Pal::accent);
-            g.fillEllipse (lr.getX() + 44.0f, lr.getCentreY() - 2.0f, 4.0f, 4.0f);
-        }
+        g.setColour (slotColour (s, rollSlot).withAlpha (! audible ? 0.3f : (hover.slot == s || s == selSlot) ? 1.0f : 0.75f));
+        g.drawText (laneNames[s], juce::Rectangle<float> (lr.getX(), lr.getCentreY() - 7.0f, 44.0f, 14.0f), juce::Justification::centredLeft);
+        if (laneEdited) { g.setColour (Pal::accent); g.fillEllipse (lr.getX() + 43.0f, lr.getCentreY() - 2.0f, 4.0f, 4.0f); }
+        keyBox (muteRect (s), "M", proc.isMuted (s), Pal::warn, hover.zone == laneMute && hover.slot == s);
+        keyBox (soloRect (s), "S", proc.isSoloed (s), Pal::accent, hover.zone == laneSolo && hover.slot == s);
     }
+
+    // everything on the time axis is clipped to the view (zoom)
+    g.saveState();
+    g.reduceClipRegion (juce::Rectangle<float>::leftTopRightBottom (gx0 - 1.0f, rulerR.getY() - 3.0f, inner.getRight() + 1.0f, laneBot).toNearestInt());
 
     // ── grid: bars, beats and (if there's room) the GRID
     {
         const double gq = gridQ();
         const float pxPerQ = (xAt (1.0) - xAt (0.0));
+        const double v0 = juce::jmax (0.0, from), v1 = juce::jmin (len, to);
         if (pxPerQ * gq >= 5.0f)
         {
             g.setColour (juce::Colours::white.withAlpha (0.035f));
-            for (double t = 0.0; t <= len + 1.0e-6; t += gq) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
+            for (double t = std::floor (v0 / gq) * gq; t <= v1 + 1.0e-6; t += gq) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
         }
         if (pxPerQ >= 6.0f)
         {
             g.setColour (juce::Colours::white.withAlpha (0.06f));
-            for (double t = 0.0; t <= len + 1.0e-6; t += 1.0) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
+            for (double t = std::floor (v0); t <= v1 + 1.0e-6; t += 1.0) g.fillRect (xAt (t), laneTop, 1.0f, laneBot - laneTop);
         }
         const int nb = (int) std::round (len / bpb);
-        const int every = nb > 12 ? 2 : 1;
-        g.setFont (Fonts::led (10.0f, 0.04f));
         for (int b = 0; b <= nb; ++b)
         {
             const float x = xAt (b * bpb);
             g.setColour (juce::Colours::white.withAlpha (b == 0 || b == nb ? 0.22f : 0.12f));
             g.fillRect (x, laneTop, 1.0f, laneBot - laneTop);
-            g.fillRect (x, rulerR.getBottom() - 4.0f, 1.0f, 4.0f);
-            if (b % every != 0 || b == nb) continue;
-            const juce::String label = atBarMode ? juce::String (dropBar - plan.s.lengthBars + b) : juce::String (b + 1);
+        }
+        // 1.3.1: the ruler counts from the START marker (bar 1 of the roll as it plays; the song bar is in the DROP
+        // BAR hint). Beat-precise: if START is on a beat, the bars count from there.
+        const float pxPerBar = pxPerQ * (float) bpb;
+        const int every = pxPerBar < 12.0f ? 4 : pxPerBar < 24.0f ? 2 : 1;
+        g.setFont (Fonts::led (10.0f, 0.04f));
+        int k = 0;
+        for (double t = plan.markFrom; t < plan.markTo - 1.0e-6; t += bpb, ++k)
+        {
+            const float x = xAt (t);
             g.setColour (Pal::silkLo);
-            const bool flag = std::abs (b * bpb - plan.markFrom) < 1.0e-6;   // clear of the START marker's flag
-            g.drawText (label, juce::Rectangle<float> (x + (flag ? 10.0f : 3.0f), rulerR.getY() - 1.0f, 30.0f, 12.0f), juce::Justification::centredLeft);
+            g.fillRect (x, rulerR.getBottom() - 4.0f, 1.0f, 4.0f);
+            if (k % every != 0) continue;
+            const float lx = k == 0 ? x + tabW + 3.0f : x + 3.0f;   // bar 1 sits just after the START tab
+            g.setColour (k == 0 ? Pal::accent : Pal::silkMid);
+            g.drawText (juce::String (k + 1), juce::Rectangle<float> (lx, rulerR.getY() - 1.0f, 30.0f, 12.0f), juce::Justification::centredLeft);
         }
     }
 
@@ -948,30 +1145,31 @@ void Timeline::paint (juce::Graphics& g)
                 g.setColour (Pal::accent.withAlpha (0.45f)); g.drawRect (sr, 1.0f);
             }
 
-    // ── the drop
-    {
-        const float x = xAt (plan.len);
-        g.setColour (Pal::accent);
-        g.fillRect (x - 0.5f, rulerR.getY() - 2.0f, 1.5f, laneBot - rulerR.getY() + 2.0f);
-        g.setFont (Fonts::silkBold (12.0f, 0.12f));
-        glowText (g, atBarMode ? "DROP " + juce::String (dropBar) : juce::String ("DROP"), { x + 5.0f, rulerR.getY() - 2.0f, 80.0f, 14.0f }, juce::Justification::centredLeft, Pal::accent);
-    }
+    // ── the drop line (1.3.1: at the END marker: the crop plays into the drop)
+    const float dropX = xAt (plan.markTo);
+    g.setColour (Pal::accent);
+    g.fillRect (dropX - 0.5f, rulerR.getBottom(), 1.5f, laneBot - rulerR.getBottom());
 
     // ── hits: height = level; brightness too. They light up as the playhead passes (smooth decay).
     {
         const float pxPerQ = xAt (1.0) - xAt (0.0);
         for (const auto& e : plan.events)
         {
-            if (e.ppq < from - 1.0e-6 || e.ppq > to) continue;
+            const float x = dispX (e.ppq);
+            if (x < gx0 - 6.0f || x > inner.getRight() + 6.0f) continue;
             const auto lr = laneR[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
-            const float x = xAt (e.ppq);
             const float lv = levelOf (e.gain);
             const float maxH = lr.getHeight() - 4.0f;
             const float h = juce::jmax (2.0f, maxH * (0.12f + 0.88f * lv));
             const bool plays = plan.plays (e.ppq);
             const bool sel = isSelected (e.slot, e.ppq);
             float glow = 0.0f;
-            if (live && rel >= e.ppq && rel < e.ppq + 0.6) { const float u = (float) ((rel - e.ppq) / 0.6); glow = (1.0f - u) * (1.0f - u); }
+            if (live && plays)   // the playhead (moved into this timeline) has just passed it
+            {
+                const double tShown = e.ppq >= plan.len - 1.0e-9 ? plan.markTo + (e.ppq - plan.len) : e.ppq;
+                const double since = rel - (plan.len - plan.markTo) - tShown;
+                if (since >= 0.0 && since < 0.6) { const float u = (float) (since / 0.6); glow = (1.0f - u) * (1.0f - u); }
+            }
             auto c = slotColour (e.slot, rollSlot);
             float alpha = (0.45f + 0.55f * lv) * (plays ? 1.0f : 0.28f);
             if (e.flags & evGrace) alpha *= 0.6f;
@@ -1013,53 +1211,110 @@ void Timeline::paint (juce::Graphics& g)
                 const auto lr = laneR[(size_t) e.slot];
                 g.setFont (Fonts::led (11.0f, 0.04f));
                 glowText (g, juce::String (juce::Decibels::gainToDecibels (e.gain, -60.0f), 1) + " DB",
-                          { xAt (e.ppq) + 6.0f, lr.getY() - 2.0f, 70.0f, 13.0f }, juce::Justification::centredLeft, Pal::accent);
+                          { dispX (e.ppq) + 6.0f, lr.getY() - 2.0f, 70.0f, 13.0f }, juce::Justification::centredLeft, Pal::accent);
             }
 
-    // ── START / END markers: outside them is dimmed (it doesn't play)
+    // ── 1.4 per-sound: muted lanes dim; a lane's own filter as a curve in the lane, its settings as a tag
+    for (int s : laneOrder)
     {
-        const float xs = xAt (plan.markFrom), xe = xAt (plan.markTo);
+        const auto lr = laneR[(size_t) s].withLeft (gx0);
+        const auto& fx = es.fx[(size_t) s];
+        if (! fx.audible) { g.setColour (Pal::screen.withAlpha (0.65f)); g.fillRect (lr); }
+        juce::String tag;
+        if (fx.filterType != 0)
+        {
+            const auto hz = [] (float f) { return f >= 1000.0f ? juce::String (f / 1000.0f, 1) + "K" : juce::String (juce::roundToInt (f)); };
+            tag << (fx.filterType == 1 ? "LP " : "HP ") << hz (fx.cutoff) << (fx.filterBuild ? " BUILD" : "") << "  ";
+            juce::Path c;   // cutoff over the roll, 20 Hz - 20 kHz on the lane's height
+            for (int i = 0; i <= 60; ++i)
+            {
+                const double t = from + (to - from) * i / 60.0;
+                double f = fx.cutoff;
+                if (fx.filterBuild)
+                {
+                    const double tt = juce::jlimit (0.0, plan.len, t), x = tt / plan.len;
+                    f = t >= plan.len ? (fx.filterType == 1 ? 20000.0 : 20.0)
+                      : fx.filterType == 1 ? fx.cutoff * std::pow (20000.0 / fx.cutoff, std::pow (x, 1.15)) : 20.0 * std::pow (fx.cutoff / 20.0, std::pow (x, 1.6));
+                }
+                const float y = lr.getBottom() - 2.0f - (lr.getHeight() - 4.0f) * (float) (std::log (f / 20.0) / std::log (1000.0));
+                if (i == 0) c.startNewSubPath (xAt (t), y); else c.lineTo (xAt (t), y);
+            }
+            g.setColour (slotColour (s, rollSlot).withAlpha (0.55f));
+            g.strokePath (c, juce::PathStrokeType (1.2f));
+        }
+        if (std::abs (fx.pan) > 0.001f) tag << "PAN " << (fx.pan < 0 ? "L" : "R") << juce::roundToInt (std::abs (fx.pan) * 100.0f) << "  ";
+        if (fx.tune != 0.0f) tag << (fx.tune > 0 ? "+" : "") << juce::String (fx.tune, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") << " ST" << (fx.tuneBuild ? " BUILD" : "") << "  ";
+        if (fx.drive > 0.0f) tag << "DRIVE " << juce::roundToInt (fx.drive * 100.0f) << "  ";
+        if (fx.space != 0.0f) tag << "SPACE " << (fx.space > 0 ? "+" : "") << juce::roundToInt (fx.space * 100.0f);
+        if (tag.isNotEmpty())
+        {
+            g.setFont (Fonts::led (8.5f, 0.04f));
+            g.setColour (slotColour (s, rollSlot).withAlpha (0.8f));
+            g.drawText (tag.trimEnd(), juce::Rectangle<float> (gx0 + 4.0f, lr.getY() + 1.0f, 360.0f, 9.0f), juce::Justification::centredLeft);
+        }
+    }
+
+    // ── START / END markers (a CROP): the bars outside are kept, shown faintly; drag the markers back to get them back
+    {
+        const float xs = xAt (plan.markFrom), xe = dropX;
         g.setColour (Pal::screen.withAlpha (0.62f));
-        if (xs > gx0 + 0.5f) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (gx0, rulerR.getY(), xs, laneBot));
-        if (plan.markTo < plan.len - 1.0e-9) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (xe, rulerR.getY(), gx1, laneBot));
+        if (xs > gx0 + 0.5f) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (gx0, rulerR.getY() - 2.0f, xs, laneBot));
+        if (plan.markTo < plan.len - 1.0e-9) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (xe + 3.0f, rulerR.getY() - 2.0f, xAt (plan.len + 0.5 * bpb) + 1.0f, laneBot));
         auto marker = [&] (float x, bool start, bool hot)
         {
             const auto c = (hot ? Pal::silk : Pal::accent).withAlpha (isLocked ? 0.5f : 1.0f);
-            g.setColour (c.withAlpha (0.55f));
-            g.fillRect (x - 0.5f, rulerR.getBottom(), 1.0f, laneBot - rulerR.getBottom());
+            g.setColour (c.withAlpha (hot ? 0.9f : 0.55f));
+            g.fillRect (x - (hot ? 1.0f : 0.5f), rulerR.getBottom(), hot ? 2.0f : 1.0f, laneBot - rulerR.getBottom());
+            // a tab with its name: START reaches right of its line, END left of it (big grab areas)
+            const auto tab = start ? juce::Rectangle<float> (x, rulerR.getY() - 2.0f, tabW, rulerR.getHeight() + 2.0f)
+                                   : juce::Rectangle<float> (x - tabW, rulerR.getY() - 2.0f, tabW, rulerR.getHeight() + 2.0f);
             juce::Path p;
-            const float y0 = rulerR.getY() - 1.0f, y1 = rulerR.getBottom();
-            if (start) { p.startNewSubPath (x, y0); p.lineTo (x + 7.0f, y0); p.lineTo (x + 7.0f, y1 - 5.0f); p.lineTo (x, y1); }
-            else       { p.startNewSubPath (x, y0); p.lineTo (x - 7.0f, y0); p.lineTo (x - 7.0f, y1 - 5.0f); p.lineTo (x, y1); }
-            p.closeSubPath();
-            g.setColour (c); g.fillPath (p);
+            p.addRoundedRectangle (tab.getX(), tab.getY(), tab.getWidth(), tab.getHeight(), 3.0f, 3.0f, ! start, start, ! start, start);
+            g.setColour (c.withAlpha (hot ? 1.0f : 0.9f)); g.fillPath (p);
+            g.setColour (Pal::screen);
+            g.setFont (Fonts::led (9.5f, 0.08f));
+            g.drawText (start ? "START" : "END", tab, juce::Justification::centred, false);
         };
-        marker (xs, true, hover.zone == markerStart || (drag == dragMarker && press.zone == markerStart));
         marker (xe, false, hover.zone == markerEnd || (drag == dragMarker && press.zone == markerEnd));
+        marker (xs, true, hover.zone == markerStart || (drag == dragMarker && press.zone == markerStart));
+        g.setFont (Fonts::silkBold (12.0f, 0.12f));
+        glowText (g, atBarMode ? "DROP " + juce::String (dropBar) : juce::String ("DROP"), { xe + 5.0f, rulerR.getY() - 2.0f, 80.0f, 14.0f }, juce::Justification::centredLeft, Pal::accent);
     }
 
     // ── a box being dragged
     if (drag == dragBox)
     {
-        const auto box = juce::Rectangle<float> (boxA, boxB);
+        const auto box = juce::Rectangle<float> (juce::Point<float> (xAt (boxAT), boxAY), boxB);
         g.setColour (Pal::accent.withAlpha (0.08f)); g.fillRect (box);
         g.setColour (Pal::accent.withAlpha (0.6f)); g.drawRect (box, 1.0f);
     }
 
     // ── the playhead
-    if (live && rel >= from && rel <= to)
+    const double relShown = rel - (plan.len - plan.markTo);   // play time -> this timeline (the crop plays into the drop)
+    if (live && relShown >= from && relShown <= to)
     {
-        const float x = xAt (rel);
+        const float x = xAt (relShown);
         g.setColour (juce::Colours::white.withAlpha (0.85f));
         g.fillRect (x - 0.75f, rulerR.getY(), 1.5f, laneBot - rulerR.getY());
     }
+    g.restoreState();
 }
 
 // ── Slot strips ──────────────────────────────────────────────────────────────
 SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
 {
-    for (auto* b : { &key, &modeKey, &prevKey, &nextKey, &similarKey }) addAndMakeVisible (b);
+    for (auto* b : { &key, &modeKey, &prevKey, &nextKey, &similarKey, &muteKey, &soloKey }) addAndMakeVisible (b);
     addAndMakeVisible (level);
+    setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    muteKey.setTooltip ("MUTE this sound (CMD-click: unmute all). Undo with CMD+Z");
+    soloKey.setTooltip ("SOLO (adds up; ALT-click: only this one; CMD-click: clear all). Undo with CMD+Z");
+    for (auto* b : { &muteKey, &soloKey })
+        b->onClick = [this, b]
+        {
+            const auto m = juce::ModifierKeys::getCurrentModifiers();
+            ed.proc.muteSolo (slot, b == &soloKey, m.isAltDown() ? AutoRollAudioProcessor::msExclusive : m.isCommandDown() ? AutoRollAudioProcessor::msClearAll : AutoRollAudioProcessor::msToggle);
+            ed.refreshAll();
+        };
     key.setButtonText (slotNames[slot]);
     modeKey.setVisible (slot == fill || slot == snare || slot == kick || slot == crash);
     static const char* const tips[] = {
@@ -1187,6 +1442,11 @@ void SlotStrip::resized()
     r.removeFromTop (56);
     auto row = r.removeFromTop (38);
     level.setBounds (row.removeFromRight (40).withSizeKeepingCentre (38, 38));
+    {   // 1.4: M / S on the sound's screen, top right
+        const auto sc = screenRect().toNearestInt();
+        soloKey.setBounds (sc.getRight() - 26, sc.getY() + 5, 22, 18);
+        muteKey.setBounds (sc.getRight() - 50, sc.getY() + 5, 22, 18);
+    }
     row.removeFromRight (6);
     prevKey.setBounds (row.removeFromLeft (38));
     row.removeFromLeft (4);
@@ -1231,6 +1491,10 @@ void SlotStrip::refresh()
     similarKey.getProperties().set ("locked", ! ar::gate::drumFinder (u));
     similarKey.getProperties().set ("lampState", bi.similar);
     level.getProperties().set ("locked", level.isLocked());
+    muteKey.getProperties().set ("lampState", p.isMuted (slot));
+    soloKey.getProperties().set ("lampState", p.isSoloed (slot));
+    muteKey.setToggleState (p.isMuted (slot), juce::dontSendNotification);
+    soloKey.setToggleState (p.isSoloed (slot), juce::dontSendNotification);
     repaint();
 }
 
@@ -1239,30 +1503,44 @@ void SlotStrip::paint (juce::Graphics& g)
     auto& p = ed.proc;
     const bool selected = p.selectedSlot.load() == slot;
     auto r = getLocalBounds().toFloat();
-    if (selected) { g.setColour (Pal::accent.withAlpha (0.55f)); g.drawRoundedRectangle (r.reduced (1.0f), 7.0f, 1.2f); }
-    auto scr = juce::Rectangle<float> (6.0f, 52.0f, r.getWidth() - 12.0f, 50.0f);
+    // 1.4: the selected sound is clearly lit (and its lane in the note editor); hovering glows
+    if (selected) { g.setColour (Pal::accent.withAlpha (0.07f)); g.fillRoundedRectangle (r.reduced (1.0f), 7.0f); }
+    if (selected || hot) { g.setColour (Pal::accent.withAlpha (selected ? 0.9f : 0.4f)); g.drawRoundedRectangle (r.reduced (1.0f), 7.0f, selected ? 2.0f : 1.2f); }
+    auto scr = screenRect();
     drawScreen (g, scr, 4.0f);
+    if (selected || hot)
+    {
+        g.setColour (Pal::accent.withAlpha (selected ? 0.55f : 0.3f));
+        g.drawRoundedRectangle (scr.reduced (0.5f), 4.0f, 1.2f);
+    }
     const auto smp = p.current (slot);
     const auto src = p.source (slot);
     const bool locked = ! p.soundAllowed (slot, src);
+    const bool audible = p.isAudible (slot);
     juce::String name = smp != nullptr ? smp->name : "-";
     if (src.path.isNotEmpty() && smp != nullptr && smp->path != src.path) name = juce::File (src.path).getFileNameWithoutExtension() + " (MISSING)";
-    g.setFont (Fonts::led (13.5f, 0.02f));
-    g.setColour (locked ? Pal::silkLo : Pal::accent);
-    g.drawFittedText (name.toUpperCase(), scr.reduced (10.0f, 6.0f).removeFromTop (18.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.7f);
+    g.setFont (Fonts::led (15.0f, 0.02f));
+    const auto textR = scr.reduced (10.0f, 5.0f).withTrimmedRight (52.0f);
+    glowText (g, name.toUpperCase(), textR.withHeight (20.0f), juce::Justification::centredLeft,
+              (locked ? Pal::silkLo : Pal::accent).withAlpha (audible ? 1.0f : 0.4f));
     const auto bi = p.browseInfo (slot);
-    juce::String info = bi.label + (bi.pos >= 0 ? "  " + juce::String (bi.pos + 1) + " / " + juce::String (bi.total) : juce::String()) + "   CLICK = FIND";
+    juce::String info = selected ? juce::String ("EDITING BELOW   DOUBLE-CLICK: FIND") : juce::String ("CLICK TO EDIT   DOUBLE-CLICK: FIND");
     if (locked) info = "UPGRADE TO PLAY THIS SOUND";
+    else if (bi.pos >= 0 && ! hot && ! selected) info = bi.label + "  " + juce::String (bi.pos + 1) + " / " + juce::String (bi.total) + "   CLICK TO EDIT";
     g.setFont (Fonts::silkMed (11.5f, 0.06f));
-    g.setColour (Pal::silkLo);
+    g.setColour (hot || selected ? Pal::silk : Pal::silkMid);
     g.drawFittedText (info, scr.reduced (10.0f, 6.0f).removeFromBottom (16.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
 }
 
-void SlotStrip::mouseDown (const juce::MouseEvent& e)
+void SlotStrip::mouseDown (const juce::MouseEvent&)
 {
-    ed.selectSlot (slot);
-    if (e.y >= 52 && e.y <= 102) { ed.openFinder (slot); return; }   // the sound's screen opens DRUM FINDER for this slot
-    ed.proc.previewSlot (slot);
+    ed.selectSlot (slot);   // 1.4: click = edit this sound (its controls show in the SOUND strip)
+    if (! ed.proc.getEngine().uiActive.load()) ed.proc.previewSlot (slot);
+}
+
+void SlotStrip::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (screenRect().contains (e.position)) ed.openFinder (slot);   // DRUM FINDER for this sound
 }
 
 void SlotStrip::filesDropped (const juce::StringArray& files, int, int)
@@ -1289,6 +1567,7 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     addAndMakeVisible (audioKey); addAndMakeVisible (midiOutKey);
     addAndMakeVisible (timeline);
     for (int s = 0; s < numSlots; ++s) addAndMakeVisible (strips.add (new SlotStrip (*this, s)));
+    buildSoundControls();
 
     auto styleStep = [this] (int d)
     {
@@ -1486,6 +1765,82 @@ void AutoRollAudioProcessorEditor::selectSlot (int s)
 {
     proc.selectedSlot = juce::jlimit (0, numSlots - 1, s);
     for (auto* st : strips) st->repaint();
+    showSoundControls();
+    timeline.repaint();
+    repaint (soundArea);
+}
+
+// ── 1.4 SOUND strip: the selected sound's own controls ──────────────────────
+void AutoRollAudioProcessorEditor::buildSoundControls()
+{
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        auto sc = std::make_unique<SoundControls>();
+        auto& c = *sc;
+        auto id = [slot] (int k) { return AutoRollAudioProcessor::fxId (slot, k); };
+        auto locked = [this] { return ! ar::gate::soundFx (u()); };
+        const char* tips[] = { "CUTOFF: where this sound's own filter sits (BUILD: it sweeps there with the build)",
+                               "PAN: move this sound left or right (on top of the roll's own spread)",
+                               "SPACE: more (or less) reverb on this sound than the build gives it",
+                               "TUNE: semitones (BUILD: it rises to this by the drop)",
+                               "DRIVE: light saturation on this sound" };
+        const int ks[] = { 2, 0, 4, 5, 7 };   // Cutoff, Pan, Space, Tune, Drive
+        const double defs[] = { 1000.0, 0.0, 0.0, 0.0, 0.0 };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& k = *c.knobs[i];
+            addChildComponent (k);
+            k.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            k.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+            k.setRotaryParameters (juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
+            k.setPopupDisplayEnabled (true, true, this);
+            k.isLocked = locked;
+            k.onLockedClick = [this] { openPro ("PER-SOUND CONTROLS ARE IN THE UPGRADE"); };
+            k.setTooltip (juce::String (tips[i]) + ". Double-click: back to 0");
+            c.atts.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id (ks[i]), k));
+            k.setDoubleClickReturnValue (true, defs[i]);
+            k.onValueChange = [this] { timeline.repaint(); repaint (soundArea); };
+        }
+        auto key = [this, slot, locked] (juce::TextButton& b, int k, const juce::String& tip)
+        {
+            addChildComponent (b);
+            b.setTooltip (tip);
+            b.onClick = [this, slot, k, locked]
+            {
+                if (locked()) { openPro ("PER-SOUND CONTROLS ARE IN THE UPGRADE"); return; }
+                const auto pid = AutoRollAudioProcessor::fxId (slot, k);
+                const float cur = proc.param (pid.toRawUTF8());
+                proc.setParam (pid.toRawUTF8(), k == 1 ? (float) (((int) std::lround (cur) + 1) % 3) : (cur > 0.5f ? 0.0f : 1.0f));
+                refreshAll();
+            };
+        };
+        key (c.filterKey, 1, "This sound's FILTER: off, low-pass or high-pass");
+        key (c.filterBuildKey, 3, "FILTER BUILD: the filter sweeps with the build (low-pass opens, high-pass rises) instead of staying put");
+        key (c.tuneBuildKey, 6, "TUNE BUILD: rise to the TUNE by the drop instead of a fixed tuning");
+        sound[(size_t) slot] = std::move (sc);
+    }
+}
+
+void AutoRollAudioProcessorEditor::showSoundControls()
+{
+    const int sel = proc.selectedSlot.load();
+    const bool lk = ! ar::gate::soundFx (u());
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        auto& c = *sound[(size_t) slot];
+        const bool on = slot == sel;
+        for (auto* k : c.knobs) { k->setVisible (on); k->getProperties().set ("locked", lk); }
+        for (auto* b : { &c.filterKey, &c.filterBuildKey, &c.tuneBuildKey }) { b->setVisible (on); b->getProperties().set ("locked", lk); }
+        const int ft = (int) std::lround (proc.param (AutoRollAudioProcessor::fxId (slot, 1).toRawUTF8()));
+        c.filterKey.setButtonText (ft == 1 ? "LOW-PASS" : ft == 2 ? "HIGH-PASS" : "FILTER OFF");
+        c.filterKey.setToggleState (ft != 0, juce::dontSendNotification);
+        c.filterBuildKey.setToggleState (proc.param (AutoRollAudioProcessor::fxId (slot, 3).toRawUTF8()) > 0.5f, juce::dontSendNotification);
+        c.filterBuildKey.getProperties().set ("lampState", c.filterBuildKey.getToggleState());
+        c.tuneBuildKey.setToggleState (proc.param (AutoRollAudioProcessor::fxId (slot, 6).toRawUTF8()) > 0.5f, juce::dontSendNotification);
+        c.tuneBuildKey.getProperties().set ("lampState", c.tuneBuildKey.getToggleState());
+        c.filterKey.getProperties().set ("lampState", ft != 0);
+        c.cutoff.setEnabled (ft != 0); c.filterBuildKey.setEnabled (ft != 0);
+    }
 }
 
 void AutoRollAudioProcessorEditor::updateKeys()
@@ -1520,6 +1875,7 @@ void AutoRollAudioProcessorEditor::updateKeys()
 void AutoRollAudioProcessorEditor::refreshAll()
 {
     updateKeys();
+    showSoundControls();
     for (auto* s : strips) s->refresh();
     repaint();
 }
@@ -1535,6 +1891,7 @@ void AutoRollAudioProcessorEditor::timerCallback()
     }
     static int tick = 0;
     if (++tick % 6 == 0) { updateKeys(); for (auto* s : strips) s->refresh(); repaint (styleArea); repaint (barArea); }
+    timeline.tick();
     timeline.repaint();
 }
 
@@ -1574,7 +1931,18 @@ void AutoRollAudioProcessorEditor::resized()
     const int sw = (W - 2 * padX - 4 * 10) / 5;
     for (int s = 0; s < numSlots; ++s) strips[s]->setBounds (padX + s * (sw + 10), soundsY + 32, sw, 146);
 
-    // BOTTOM
+    // BOTTOM: AUDITION, the selected sound's own controls (1.4), drag-out, output
+    soundArea = { padX + 164, bottomY - 34, 620, 96 };
+    for (auto& sc : sound)
+    {
+        const int x0 = soundArea.getX() + 96;
+        sc->filterKey.setBounds (x0, bottomY - 8, 84, 24);
+        sc->filterBuildKey.setBounds (x0, bottomY + 22, 84, 22);
+        LockSlider* order[] = { &sc->cutoff, &sc->pan, &sc->space, &sc->tune };
+        for (int i = 0; i < 4; ++i) order[i]->setBounds (x0 + 92 + i * 60, bottomY - 8, 52, 52);
+        sc->tuneBuildKey.setBounds (x0 + 92 + 4 * 60, bottomY + 6, 56, 22);
+        sc->drive.setBounds (x0 + 92 + 4 * 60 + 64, bottomY - 8, 52, 52);
+    }
     auditionKey.setBounds (padX, bottomY, 150, 46);
     audioKey.setBounds (W - padX - 320, bottomY, 100, 46);
     midiOutKey.setBounds (W - padX - 214, bottomY, 100, 46);
@@ -1631,7 +1999,7 @@ void AutoRollAudioProcessorEditor::renderBackground()
     section ("DROP", padX, ctlY - 8, 262);
     section ("ROLL", 346, ctlY - 8, 404);
     section ("RISE", 776, ctlY - 8, W - padX - 776);
-    section ("SOUNDS", padX, soundsY, W - 2 * padX - 176);
+    section ("SOUNDS", padX, soundsY, 420);
 
     g.setFont (Fonts::silkSemi (11.0f, 0.24f));
     g.setColour (Pal::silkLo);
@@ -1680,12 +2048,19 @@ void AutoRollAudioProcessorEditor::paint (juce::Graphics& g)
         g.setColour (Pal::silkLo);
         const auto plan = proc.uiPlan();
         juce::String hint;
+        // 1.3.1: follows the crop (its length and where its bar 1 is in the song)
+        const double bpbH = plan.s.beatsPerBar, rollBeats = plan.cropLen();
+        const juce::String lenT = Timeline::lengthText (rollBeats, bpbH);
         if (trig == atBar)
         {
-            const int startBar = (int) std::lround (proc.param ("dropBar")) - plan.s.lengthBars;
-            hint = startBar >= 1 ? "Roll starts bar " + juce::String (startBar) : "Roll starts before bar 1";
+            const double startQ = ((int) std::lround (proc.param ("dropBar")) - 1) * bpbH - rollBeats;   // song quarter notes from bar 1
+            const int startBar = (int) std::floor (startQ / bpbH + 1.0e-9) + 1;
+            const int beat = (int) std::lround (startQ - (startBar - 1) * bpbH) + 1;
+            hint = startQ >= -1.0e-9 ? "Roll starts bar " + juce::String (startBar) + (beat > 1 ? " beat " + juce::String (beat) : juce::String())
+                                       + juce::String (juce::CharPointer_UTF8 (" \xc2\xb7 ")) + lenT
+                                     : "Roll starts before bar 1 " + juce::String (juce::CharPointer_UTF8 ("\xc2\xb7 ")) + lenT;
         }
-        else hint = "A note starts the roll, the drop is " + juce::String (plan.s.lengthBars) + (plan.s.lengthBars == 1 ? " bar" : " bars") + " later";
+        else hint = "A note starts the roll, the drop is " + lenT + " later";
         g.drawFittedText (hint, juce::Rectangle<int> (padX + 220, ctlY + 80, 100, 46), juce::Justification::centredLeft, 3, 0.8f);
     }
 
@@ -1707,7 +2082,41 @@ void AutoRollAudioProcessorEditor::paint (juce::Graphics& g)
     else if (proc.audition.load()) foot = "AUDITION loops the roll while your DAW is stopped. Press play in the DAW to hear it at the drop bar.";
     else if (u()) foot = "Click NEXT while it plays to swap the sound in time. Drop a sample on a slot to use your own.";
     else foot = "Free: the tech house roll, built-in snare, length, rates and velocity. UPGRADE for styles, rises, kick, crash, fills and DRUM FINDER.";
-    g.drawFittedText (foot, juce::Rectangle<int> (padX + 166, bottomY + 4, W - 2 * padX - 166 - 336, 38), juce::Justification::centredLeft, 2, 0.8f);
+    g.drawFittedText (foot, juce::Rectangle<int> (padX + 470, soundsY - 2, W - 2 * padX - 176 - 480, 18), juce::Justification::centredLeft, 1, 0.7f);
+
+    // 1.4 SOUND strip: the selected sound's name, its controls' names and values
+    {
+        const int sel = proc.selectedSlot.load();
+        auto& c = *sound[(size_t) sel];
+        const juce::String nm = sel == fill ? juce::String ("PERC / FILL") : juce::String (slotNames[sel]);
+        g.setFont (Fonts::silkBold (17.0f, 0.12f));
+        glowText (g, nm, { (float) soundArea.getX(), (float) bottomY - 8.0f, 92.0f, 20.0f }, juce::Justification::centredLeft, Pal::accent);
+        g.setFont (Fonts::silkMed (10.5f, 0.14f));
+        g.setColour (Pal::silkLo);
+        g.drawText (ar::gate::soundFx (u()) ? "ITS OWN SOUND" : "UPGRADE", soundArea.getX(), bottomY + 14, 92, 14, juce::Justification::centredLeft);
+        const char* names[] = { "CUTOFF", "PAN", "SPACE", "TUNE", "DRIVE" };
+        g.setFont (Fonts::silkSemi (10.5f, 0.2f));
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto b = c.knobs[i]->getBounds();
+            g.setColour (Pal::silkLo);
+            g.drawText (names[i], b.getX() - 8, b.getY() - 13, b.getWidth() + 16, 12, juce::Justification::centred);
+            const double v = c.knobs[i]->getValue();
+            juce::String t;
+            switch (i)
+            {
+                case 0: t = v >= 1000.0 ? juce::String (v / 1000.0, 1) + "K" : juce::String (juce::roundToInt (v)); break;
+                case 1: t = std::abs (v) < 0.5 ? juce::String ("C") : (v < 0 ? "L" : "R") + juce::String (juce::roundToInt (std::abs (v))); break;
+                case 2: t = (v > 0 ? "+" : "") + juce::String (juce::roundToInt (v)) + "%"; break;
+                case 3: t = (v > 0 ? "+" : "") + juce::String (v, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " ST"; break;
+                default: t = juce::String (juce::roundToInt (v)) + "%"; break;
+            }
+            g.setFont (Fonts::led (10.0f, 0.02f));
+            g.setColour (Pal::silkMid);
+            g.drawText (t, b.getX() - 8, b.getBottom() - 2, b.getWidth() + 16, 12, juce::Justification::centred);
+            g.setFont (Fonts::silkSemi (10.5f, 0.2f));
+        }
+    }
 }
 
 // ── Style browser ────────────────────────────────────────────────────────────

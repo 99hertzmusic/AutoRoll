@@ -8,7 +8,9 @@
 //     plays exactly the hits you see (time, level, flags) until RESET. The rises still apply to them: PITCH, FILTER,
 //     SPACE, WIDTH, the RISER, the sounds and the slot levels follow the dials, because a hit stores its pitch and pan
 //     as offsets from the rise, not as fixed values.
-//   - START / END markers (Sam: "I like bars 4 to 8"): only the hits between them play, render and drag out.
+//   - START / END markers (Sam: "I like bars 4 to 8"): a CROP (1.3.1). The stretch between them becomes the roll:
+//     START is its bar 1 and it plays leading into the drop (END on the drop). Non-destructive: the bars outside are
+//     kept (with any edits in them) and come back exactly when the markers go back.
 // Everything is stored relative to the roll start at the length it was made at (madeLen). If LENGTH changes, the
 // hits and markers stay where they were relative to the DROP (a build is lined up to the drop): hits that end up
 // before the new start don't play, and come back if the length goes back.
@@ -155,11 +157,12 @@ inline void markersOn (const Edits* ed, double len, double& from, double& to)
     if (to - from < 1.0e-6) { from = 0.0; to = len; }   // pushed out of the roll by a LENGTH change: full build
 }
 
-// The edit layer onto a built plan. trim = drop what's outside the markers (what plays); the editor keeps them (dimmed).
+// The edit layer onto a built plan. trim = the crop as it plays (moved onto the drop); the editor's view keeps the
+// original timeline (cropped-away bars dimmed).
 // No allocation: events / scratch are reserved (runs on the audio thread when an edit arrives).
 inline void applyEdits (Plan& p, const Edits* ed, bool trim)
 {
-    p.markFrom = 0.0; p.markTo = p.len;
+    p.markFrom = 0.0; p.markTo = p.len; p.cropShift = 0.0;
     if (ed == nullptr) return;
     markersOn (ed, p.len, p.markFrom, p.markTo);
     if (ed->anyLane())
@@ -181,12 +184,17 @@ inline void applyEdits (Plan& p, const Edits* ed, bool trim)
         std::sort (out.begin(), out.end(), [] (const Event& a, const Event& b) { return a.ppq < b.ppq || (a.ppq == b.ppq && a.slot < b.slot); });
         p.events.swap (p.scratch);
     }
-    if (trim && p.trimmed())
-        p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&p] (const Event& e) { return ! p.plays (e.ppq); }), p.events.end());
     const int voice = rollVoice (p.s);
     p.rollHits = 0;
     for (auto& e : p.events) if (e.slot == voice && (e.flags & evRoll) && ! (e.flags & evLayer) && p.plays (e.ppq)) ++p.rollHits;
-    p.first = p.markFrom;
+    if (trim && p.trimmed())
+    {
+        // the CROP: keep the stretch (+ the drop), moved later so its END is on the drop. Order is kept.
+        p.events.erase (std::remove_if (p.events.begin(), p.events.end(), [&p] (const Event& e) { return ! p.plays (e.ppq); }), p.events.end());
+        p.cropShift = p.len - p.markTo;
+        for (auto& e : p.events) if (e.ppq < p.len - 1.0e-9) e.ppq += p.cropShift;
+    }
+    p.first = p.cropStart();
 }
 
 // ── Edit operations. `gen` = the generated roll for the current settings (no edits). Each returns true if it changed

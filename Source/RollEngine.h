@@ -45,9 +45,31 @@ struct Transport
 
 enum Trigger : int { atBar = 0, midiNote };
 
+// 1.4 PER-SOUND controls (one set per slot). Defaults = exactly the 1.3 sound (Test: golden hashes).
+//   PAN: added to each hit's pan (the roll's own left / right spread stays). TUNE: semitones on every hit, or (BUILD)
+//   rising to it with the build (x squared, like PITCH). FILTER: an SVF on the slot (LP / HP), static at CUTOFF, or
+//   (BUILD) moving with the build like the global sweep: LP opens from CUTOFF to 20 kHz at the drop, HP rises from
+//   20 Hz to CUTOFF. It runs BEFORE the global FILTER sweep (in series). DRIVE: tanh saturation after the filter.
+//   SPACE (-100..+100 %): roll sounds send (1 + SPACE) x the global SPACE build to the reverb; the dry drop sounds
+//   (crash, the drop kick) send SPACE x 0.6, so 0 = as before. MUTE / SOLO: DAW rules (Features.h: free), 10 ms ramps.
+struct SlotFx
+{
+    float pan = 0.0f;              // -1..1
+    int filterType = 0;            // 0 off, 1 low-pass, 2 high-pass
+    float cutoff = 1000.0f;        // Hz
+    bool filterBuild = false;
+    float space = 0.0f;            // -1..1
+    float tune = 0.0f;             // semitones
+    bool tuneBuild = false;
+    float drive = 0.0f;            // 0..1
+    bool audible = true;           // after MUTE / SOLO
+    bool chain() const { return filterType != 0 || drive > 0.0f || space != 0.0f; }
+};
+
 struct EngineSettings
 {
     Settings plan;
+    std::array<SlotFx, numSlots> fx {};
     int trigger = atBar;
     int dropBar = 33;                      // 1-based bar of the drop
     std::array<float, numSlots> slotGain { 1, 1, 1, 1, 1 };
@@ -122,6 +144,7 @@ private:
 
     void rebuildIfNeeded (double bpm, double beatsPerBar);
     void renderPiece (float* L, float* R, int start, int m, double ppq, double windowFrom, bool timeRunning);
+    float slotCutoff (int slot, double rel) const;   // 1.4: the slot filter's cutoff at a (play) time
     void startVoice (const Event& e, int delay, double elapsedSamples, const SamplePtr* override = nullptr);
     void fadeAll (int samples, bool rollOnly = false);
     void catchUp (double rel);
@@ -137,7 +160,13 @@ private:
 
     double sr = 44100.0, curBpm = 120.0, curBpb = 4.0;
     int maxBlockSize = 512;
-    juce::AudioBuffer<float> bus;              // 0/1 roll, 2/3 drop, 4/5 reverb send
+    juce::AudioBuffer<float> bus;              // 0/1 roll, 2/3 drop, 4/5 reverb send, 6/7 extra send (pre-sweep), 8/9 dry send
+    // 1.4 per-sound chains: a stereo buffer per (slot, roll / drop bus), its filter, the smoothed cutoff and MUTE gain
+    juce::AudioBuffer<float> slotBus;          // channel (slot * 2 + dropBus) * 2 + ch
+    SVF slotF[numSlots][2][2], hpX[2], lpX[2];
+    std::array<float, numSlots> cutSm {}, muteG {};
+    std::array<bool, numSlots> chainOn {};
+    bool xsOn = false, freshMute = true;
     juce::Reverb reverb;
     SVF hp[2], sendHp[2], riserBp[2], lp[2];   // lp: 1.2 LOW-PASS OPEN
     juce::Random noise { 99 };
