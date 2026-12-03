@@ -395,9 +395,11 @@ void Timeline::layout()
     fitR = { gridR.getX() - 46.0f, headR.getY(), 40.0f, 16.0f };
     zoomInR = { fitR.getX() - 28.0f, headR.getY(), 24.0f, 16.0f };
     zoomOutR = { zoomInR.getX() - 28.0f, headR.getY(), 24.0f, 16.0f };
+    // 1.5: the RISER lane, thin, under the others (its level + filter curve)
+    riserR = { lanesR.getX(), lanesR.getBottom() - 24.0f, lanesR.getWidth(), 24.0f };
     // the roll lane is twice as tall as the others
     const int rollSlot = rollVoice (plan.s);
-    float unit = lanesR.getHeight() / (float) (numSlots + 1), y = lanesR.getY();
+    float unit = (lanesR.getHeight() - 25.0f) / (float) (numSlots + 1), y = lanesR.getY();
     for (int s : laneOrder)
     {
         const float h = unit * (s == rollSlot ? 2.0f : 1.0f);
@@ -410,6 +412,40 @@ void Timeline::layout()
         for (int i = 0; i < numRates; ++i) { rateR[(size_t) i] = { x, toolsR.getY(), 46.0f, 14.0f }; x += 50.0f; }
     }
     else for (auto& r : rateR) r = {};
+    // 1.5 BAR FILLS pill (tools row, left) when no stretch is selected
+    if (selFrom < selTo) fillsR = {};
+    else
+    {
+        static const char* const ev[] = { "OFF", "EVERY 4", "EVERY 2", "EVERY BAR" };
+        static const char* const ln[] = { "1/2 BEAT", "1 BEAT", "2 BEATS" };
+        static const char* const rt[] = { "1/16", "1/16T", "1/32", "1/8T", "FLAMS", "PICKUP" };
+        const auto& s = plan.s;
+        fillsText = juce::String ("BAR FILLS ") + ev[juce::jlimit (0, 3, s.barFills)];
+        if (s.barFills > 0) fillsText << "  " << ln[juce::jlimit (0, 2, s.barFillLen)] << "  " << rt[juce::jlimit (0, 5, s.barFillRate)]
+                                      << (s.barFillVoice == bfPerc ? "  PERC" : s.barFillVoice == bfClap ? "  CLAP" : "") << (s.barFillGrow ? "  GROWS" : "");
+        fillsR = { toolsR.getX(), toolsR.getY(), textWidth (Fonts::led (11.0f, 0.06f), fillsText) + 18.0f, 14.0f };
+    }
+}
+
+int Timeline::lanePart (int lane)
+{
+    using namespace roll::rnd;
+    switch (lane)
+    {
+        case crash: return pCrash;
+        case clap:  return pClap;
+        case fill:  return pPerc;
+        case kick:  return pKick;
+        case snare: return pRoll;
+        default:    return pRiser;
+    }
+}
+
+void Timeline::pulseLanes (unsigned mask)
+{
+    pulseMask = mask;
+    pulseAt = juce::Time::getMillisecondCounterHiRes();
+    repaint();
 }
 
 float Timeline::xAt (double ppq) const
@@ -563,7 +599,16 @@ Timeline::Hit Timeline::hitTest (juce::Point<float> pt) const
     if (redoR.contains (pt)) { h.zone = pillRedo; return h; }
     if (resetR.contains (pt)) { h.zone = pillReset; return h; }
     for (int i = 0; i < numRates; ++i) if (rateR[(size_t) i].contains (pt)) { h.zone = pillRate; h.index = i; return h; }
+    if (fillsR.contains (pt)) { h.zone = pillFills; return h; }
     const auto& plan = ed.proc.uiPlan();
+    if (riserR.contains (pt))   // 1.5: the RISER lane (no hits: padlock, dice, M, S)
+    {
+        if (pt.x >= lanesR.getX() + gutterW) return h;
+        h.slot = AutoRollAudioProcessor::riserLane;
+        h.zone = lockRect (h.slot).expanded (2.0f).contains (pt) ? laneLock : diceRect (h.slot).expanded (1.5f).contains (pt) ? laneDice
+               : muteRect (h.slot).expanded (1.5f).contains (pt) ? laneMute : soloRect (h.slot).expanded (1.5f).contains (pt) ? laneSolo : laneLabel;
+        return h;
+    }
     if (rulerR.expanded (0.0f, 3.0f).contains (pt))
     {
         // the START / END tabs (and 8 px either side of their lines) are the grab areas
@@ -577,7 +622,8 @@ Timeline::Hit Timeline::hitTest (juce::Point<float> pt) const
     if (slot >= 0 && pt.x < lanesR.getX() + gutterW)   // 1.4: the lane's label, M, S
     {
         h.slot = slot;
-        h.zone = muteRect (slot).expanded (1.5f).contains (pt) ? laneMute : soloRect (slot).expanded (1.5f).contains (pt) ? laneSolo : laneLabel;
+        h.zone = muteRect (slot).expanded (1.5f).contains (pt) ? laneMute : soloRect (slot).expanded (1.5f).contains (pt) ? laneSolo
+               : lockRect (slot).expanded (2.0f).contains (pt) ? laneLock : diceRect (slot).expanded (1.5f).contains (pt) ? laneDice : laneLabel;
         return h;
     }
     if (slot < 0 || pt.x < xAt (from) - 4.0f) return h;
@@ -631,6 +677,42 @@ void Timeline::showGridMenu()
     });
 }
 
+void Timeline::showBarFillsMenu()
+{
+    auto& p = ed.proc;
+    if (! ar::gate::barFills (ed.u())) { ed.openPro ("BAR FILLS ARE IN THE UPGRADE (3 FREE PRESETS USE THEM)"); return; }
+    juce::PopupMenu m;
+    m.setLookAndFeel (&ed.getLookAndFeel());
+    auto cur = [&p] (const char* id) { return (int) std::lround (p.param (id)); };
+    m.addSectionHeader ("BAR FILLS: little fills at the end of the bars");
+    const char* ev[] = { "Off", "Every 4 bars", "Every 2 bars", "Every bar" };
+    for (int i = 0; i < 4; ++i) m.addItem (100 + i, ev[i], true, cur ("barFills") == i);
+    m.addSeparator();
+    const char* ln[] = { "1/2 beat long", "1 beat long", "2 beats long" };
+    for (int i = 0; i < 3; ++i) m.addItem (200 + i, ln[i], true, cur ("barFillLen") == i);
+    m.addSeparator();
+    const char* rt[] = { "1/16", "1/16 triplets", "1/32", "1/8 triplets", "Flams (1/8)", "Pickup (3 hits into the bar)" };
+    for (int i = 0; i < 6; ++i) m.addItem (300 + i, rt[i], true, cur ("barFillRate") == i);
+    m.addSeparator();
+    const char* vc[] = { "On the roll's sound", "On PERC (a run, high to low)", "On the CLAP" };
+    for (int i = 0; i < 3; ++i) m.addItem (400 + i, vc[i], true, cur ("barFillVoice") == i);
+    m.addSeparator();
+    m.addItem (500, "GROWS: every bar and longer near the drop", true, p.param ("barFillGrow") > 0.5f);
+    juce::Component::SafePointer<Timeline> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (fillsR.toNearestInt())), [safe] (int r)
+    {
+        if (safe == nullptr || r <= 0) return;
+        auto& q = safe->ed.proc;
+        if (r >= 100 && r < 104) q.setParam ("barFills", (float) (r - 100));
+        else if (r >= 200 && r < 203) q.setParam ("barFillLen", (float) (r - 200));
+        else if (r >= 300 && r < 306) q.setParam ("barFillRate", (float) (r - 300));
+        else if (r >= 400 && r < 403) q.setParam ("barFillVoice", (float) (r - 400));
+        else if (r == 500) q.setParam ("barFillGrow", q.param ("barFillGrow") > 0.5f ? 0.0f : 1.0f);
+        if (r >= 200 && q.param ("barFills") < 0.5f) q.setParam ("barFills", 2.0f);   // picking a fill shape turns them on
+        safe->ed.refreshAll();
+    });
+}
+
 void Timeline::mouseDown (const juce::MouseEvent& e)
 {
     grabKeyboardFocus();
@@ -640,7 +722,8 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
     auto& proc = ed.proc;
     const bool right = e.mods.isPopupMenu();
     const bool needsEdit = press.zone != none && press.zone != pillGrid && press.zone != pillZoomIn && press.zone != pillZoomOut && press.zone != pillFit
-                           && press.zone != laneLabel && press.zone != laneMute && press.zone != laneSolo;   // M / S and picking a sound are free
+                           && press.zone != laneLabel && press.zone != laneMute && press.zone != laneSolo   // M / S and picking a sound are free
+                           && press.zone != laneLock && press.zone != laneDice && press.zone != pillFills;  // 1.5: their own gates
     pressTimeQ = ppqAt (e.position.x); lastDragPos = e.position; lastDragMods = e.mods;
     if (needsEdit && locked()) { openPro(); press = {}; return; }
     switch (press.zone)
@@ -649,7 +732,13 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
         case pillZoomIn:  zoomAround (1.6, (xAt (from) + lanesR.getRight()) * 0.5f); break;
         case pillZoomOut: zoomAround (1.0 / 1.6, (xAt (from) + lanesR.getRight()) * 0.5f); break;
         case pillFit: fit(); break;
-        case laneLabel: ed.selectSlot (press.slot); if (! proc.getEngine().uiActive.load()) proc.previewSlot (press.slot); press = {}; break;
+        case laneLabel:
+            if (press.slot < numSlots) { ed.selectSlot (press.slot); if (! proc.getEngine().uiActive.load()) proc.previewSlot (press.slot); }
+            press = {};
+            break;
+        case laneLock: ed.togglePartLock (lanePart (press.slot)); press = {}; break;
+        case laneDice: ed.doRandom (lanePart (press.slot), e.mods.isShiftDown()); press = {}; break;
+        case pillFills: showBarFillsMenu(); press = {}; break;
         case laneMute: case laneSolo:
         {
             // DAW rules: ALT-click = exclusive, CMD-click = clear all; one UNDO step per click
@@ -698,6 +787,9 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
                 m.addItem (1, "Remove");
                 m.addItem (2, "Louder (+3 dB)");
                 m.addItem (3, "Softer (-3 dB)");
+                m.addItem (5, "Tune up 1 semitone (SHIFT + up)");
+                m.addItem (6, "Tune down 1 semitone (SHIFT + down)");
+                m.addItem (7, "Tune back to 0");
                 m.addSeparator();
                 m.addItem (4, juce::String ("Reset the ") + laneNames[slot] + " lane to the style", proc.currentEdits() != nullptr && proc.currentEdits()->edited[(size_t) slot]);
                 juce::Component::SafePointer<Timeline> safe (this);
@@ -708,6 +800,7 @@ void Timeline::mouseDown (const juce::MouseEvent& e)
                     if (r == 1) safe->deleteSelection();
                     if (r == 2 || r == 3) safe->ed.proc.edit ([keys, r] (Edits& x, const Plan& g) { return changeLevel (x, g, keys, r == 2 ? 3.0f : -3.0f); });
                     if (r == 4) { safe->ed.proc.edit ([slot] (Edits& x, const Plan&) { return resetLane (x, slot); }); safe->selected.clear(); }
+                    if (r >= 5 && r <= 7) safe->ed.proc.edit ([keys, r] (Edits& x, const Plan& g) { return changeTune (x, g, keys, r == 5 ? 1.0f : -1.0f, r == 7); });
                     safe->repaint();
                 });
                 press = {};
@@ -902,6 +995,14 @@ bool Timeline::keyPressed (const juce::KeyPress& k)
         repaint();
         return true;
     }
+    if ((k.getKeyCode() == juce::KeyPress::upKey || k.getKeyCode() == juce::KeyPress::downKey) && mods.isShiftDown())
+    {   // 1.5: SHIFT + up / down tunes the hits a semitone
+        auto keys = selected;
+        const float d = k.getKeyCode() == juce::KeyPress::upKey ? 1.0f : -1.0f;
+        if (proc.edit ([keys, d] (Edits& x, const Plan& g) { return changeTune (x, g, keys, d); })) message (d > 0 ? "TUNED UP 1 ST" : "TUNED DOWN 1 ST");
+        repaint();
+        return true;
+    }
     if (k == juce::KeyPress::upKey || k == juce::KeyPress::downKey)
     {
         auto keys = selected;
@@ -983,8 +1084,13 @@ void Timeline::paint (juce::Graphics& g)
             if (plan.s.crash && plan.s.crashBuild > 0) legend << "  1/4 CRASH";
             if (plan.s.kick == kickRollEnd || plan.s.kick == kickRollHit) legend << "  KICK ROLL " << plan.s.kickRollBars << (plan.s.kickRollBars == 1 ? " BAR" : " BARS");
             else if (plan.s.kick == kickBuild) legend << "  KICK BUILD";
+            // 1.5 BAR FILLS pill (click: the menu), then the legend
+            const bool fl = ! ar::gate::barFills (ed.u());
+            pill (g, fillsR, fillsText, hover.zone == pillFills, ! fl, plan.s.barFills > 0);
+            if (fl) padlock (g, { fillsR.getRight() + 4.0f, fillsR.getY() + 1.0f, 8.0f, 11.0f }, Pal::silkLo);
+            g.setFont (Fonts::led (10.5f, 0.06f));
             g.setColour (Pal::silkLo);
-            g.drawText (legend, toolsR.withWidth (440.0f), juce::Justification::centredLeft);
+            g.drawText (legend, toolsR.withTrimmedLeft (fillsR.getWidth() + 16.0f).withWidth (360.0f), juce::Justification::centredLeft);
         }
         juce::String right;
         bool hot = false;
@@ -995,12 +1101,15 @@ void Timeline::paint (juce::Graphics& g)
             switch (hover.zone)
             {
                 case lane:   right = isLocked ? "EDITING IS IN THE UPGRADE" : "CLICK: ADD A " + sn + "   DRAG: SELECT A STRETCH"; break;
-                case hit:    right = isLocked ? "EDITING IS IN THE UPGRADE" : "DRAG: MOVE   UP / DOWN: LEVEL   DOUBLE-CLICK: REMOVE"; break;
+                case hit:    right = isLocked ? "EDITING IS IN THE UPGRADE" : "DRAG: MOVE   UP / DOWN: LEVEL   SHIFT+ARROWS: TUNE   DOUBLE-CLICK: REMOVE"; break;
                 case ruler:  right = "CLICK: SELECT THE BAR   DOUBLE-CLICK: RESET THE MARKERS"; break;
                 case markerStart: right = "DRAG: CROP THE START (IT BECOMES BAR 1)   SHIFT: BEATS   DOUBLE-CLICK: UNDO THE CROP"; break;
                 case markerEnd:   right = "DRAG: CROP THE END (IT PLAYS INTO THE DROP)   SHIFT: BEATS"; break;
                 case pillZoomIn: case pillZoomOut: right = "ZOOM (OR CMD + SCROLL / PINCH)"; break;
-                case laneLabel: right = "CLICK: EDIT THIS SOUND (BELOW)"; break;
+                case laneLabel: right = hover.slot == AutoRollAudioProcessor::riserLane ? "THE NOISE RISER: ITS LEVEL (FILL) AND FILTER (LINE)" : "CLICK: EDIT THIS SOUND (BELOW)"; break;
+                case laneLock: right = juce::String ("LOCK ") + roll::rnd::partNames[lanePart (hover.slot)] + ": RANDOM + NEW ROLL LEAVE IT ALONE"; break;
+                case laneDice: right = juce::String ("RANDOM ") + roll::rnd::partNames[lanePart (hover.slot)] + " (SHIFT: GENTLER)"; break;
+                case pillFills: right = "LITTLE FILLS AT THE END OF EVERY 1, 2 OR 4 BARS"; break;
                 case laneMute: right = "MUTE   CMD-CLICK: UNMUTE ALL"; break;
                 case laneSolo: right = "SOLO (ADDS UP)   ALT-CLICK: ONLY THIS   CMD-CLICK: CLEAR"; break;
                 case pillFit: right = plan.trimmed() ? "FIT THE CROP / THE WHOLE ROLL" : "SHOW THE WHOLE ROLL"; break;
@@ -1013,7 +1122,7 @@ void Timeline::paint (juce::Graphics& g)
         if (right.isNotEmpty() && selFrom < selTo && ! hot) right = {};   // the step pills need the room
         if (right.isNotEmpty())
         {
-            const auto room = toolsR.withLeft (selFrom < selTo ? rateR[numRates - 1].getRight() + 10.0f : toolsR.getX() + 300.0f);
+            const auto room = toolsR.withLeft (selFrom < selTo ? rateR[numRates - 1].getRight() + 10.0f : juce::jmax (toolsR.getX() + 300.0f, fillsR.getRight() + 24.0f));
             float f = 10.5f;
             while (f > 8.5f && textWidth (Fonts::led (f, 0.06f), right) > room.getWidth()) f -= 0.5f;
             g.setFont (Fonts::led (f, 0.06f));
@@ -1033,20 +1142,50 @@ void Timeline::paint (juce::Graphics& g)
         g.setFont (Fonts::led (9.0f, 0.0f));
         g.drawText (t, kr, juce::Justification::centred, false);
     };
+    const double pulseU = (juce::Time::getMillisecondCounterHiRes() - pulseAt) / 650.0;
+    const float pulseG = pulseU >= 0.0 && pulseU < 1.0 ? (float) ((1.0 - pulseU) * (1.0 - pulseU)) : 0.0f;   // a RANDOM press: glows and fades
+    auto lockAndDice = [&] (int lane)
+    {
+        const int part = lanePart (lane);
+        const bool kept = proc.isPartLocked (part);
+        const bool rl = ! proc.canRandom();
+        padlock (g, lockRect (lane).reduced (0.5f), kept ? Pal::accent : Pal::silkLo.withAlpha (hover.zone == laneLock && hover.slot == lane ? 0.9f : 0.45f), ! kept);
+        const auto d = diceRect (lane);
+        g.setColour (juce::Colours::white.withAlpha (hover.zone == laneDice && hover.slot == lane ? 0.16f : 0.07f));
+        g.fillRoundedRectangle (d.expanded (1.0f), 2.5f);
+        dice (g, d.reduced (1.5f), (kept || rl ? Pal::silkLo.withAlpha (0.5f) : Pal::silkMid), 1.0f);
+    };
     for (int s : laneOrder)
     {
         const auto lr = laneR[(size_t) s];
         const bool audible = es.fx[(size_t) s].audible;
         g.setColour (s == selSlot ? Pal::accent.withAlpha (0.06f) : juce::Colours::white.withAlpha (s == rollSlot ? 0.035f : 0.018f));
         g.fillRect (lr.withLeft (gx0).reduced (0.0f, 0.5f));
+        if (pulseG > 0.0f && ((pulseMask >> s) & 1)) { g.setColour (Pal::accent.withAlpha (0.12f * pulseG)); g.fillRect (lr.withLeft (gx0).reduced (0.0f, 0.5f)); }
+        if (proc.isPartLocked (lanePart (s))) { g.setColour (Pal::accent.withAlpha (0.5f)); g.drawRect (lr.withRight (gx0 - 3.0f).expanded (2.0f, -1.0f), 1.0f); }
+        lockAndDice (s);
         if (s == selSlot) { g.setColour (Pal::accent.withAlpha (0.8f)); g.fillRect (lr.getX() - 6.0f, lr.getY() + 2.0f, 2.0f, lr.getHeight() - 4.0f); }
         const bool laneEdited = edits != nullptr && edits->edited[(size_t) s];
         g.setFont (Fonts::led (s == rollSlot ? 10.5f : 9.5f, 0.06f));
         g.setColour (slotColour (s, rollSlot).withAlpha (! audible ? 0.3f : (hover.slot == s || s == selSlot) ? 1.0f : 0.75f));
-        g.drawText (laneNames[s], juce::Rectangle<float> (lr.getX(), lr.getCentreY() - 7.0f, 44.0f, 14.0f), juce::Justification::centredLeft);
-        if (laneEdited) { g.setColour (Pal::accent); g.fillEllipse (lr.getX() + 43.0f, lr.getCentreY() - 2.0f, 4.0f, 4.0f); }
+        g.drawText (laneNames[s], juce::Rectangle<float> (lr.getX() + 14.0f, lr.getCentreY() - 7.0f, 44.0f, 14.0f), juce::Justification::centredLeft);
+        if (laneEdited) { g.setColour (Pal::accent); g.fillEllipse (lr.getX() + 58.0f, lr.getCentreY() - 2.0f, 4.0f, 4.0f); }
         keyBox (muteRect (s), "M", proc.isMuted (s), Pal::warn, hover.zone == laneMute && hover.slot == s);
         keyBox (soloRect (s), "S", proc.isSoloed (s), Pal::accent, hover.zone == laneSolo && hover.slot == s);
+    }
+    {   // 1.5: the RISER lane's gutter
+        const int rl = AutoRollAudioProcessor::riserLane;
+        const bool audible = es.riserAudible;
+        g.setColour (juce::Colours::white.withAlpha (0.018f));
+        g.fillRect (riserR.withLeft (gx0).reduced (0.0f, 0.5f));
+        if (pulseG > 0.0f && ((pulseMask >> rl) & 1)) { g.setColour (Pal::accent.withAlpha (0.12f * pulseG)); g.fillRect (riserR.withLeft (gx0)); }
+        if (proc.isPartLocked (roll::rnd::pRiser)) { g.setColour (Pal::accent.withAlpha (0.5f)); g.drawRect (riserR.withRight (gx0 - 3.0f).expanded (2.0f, -1.0f), 1.0f); }
+        lockAndDice (rl);
+        g.setFont (Fonts::led (9.5f, 0.06f));
+        g.setColour (LaneCol::forLane (4).withAlpha (! audible ? 0.3f : hover.slot == rl ? 1.0f : 0.75f));
+        g.drawText ("RISER", juce::Rectangle<float> (riserR.getX() + 14.0f, riserR.getCentreY() - 7.0f, 44.0f, 14.0f), juce::Justification::centredLeft);
+        keyBox (muteRect (rl), "M", proc.isMuted (rl), Pal::warn, hover.zone == laneMute && hover.slot == rl);
+        keyBox (soloRect (rl), "S", proc.isSoloed (rl), Pal::accent, hover.zone == laneSolo && hover.slot == rl);
     }
 
     // everything on the time axis is clipped to the view (zoom)
@@ -1134,6 +1273,36 @@ void Timeline::paint (juce::Graphics& g)
         }
     }
 
+    // ── 1.5 RISER lane: its level (filled) and its band-pass sweep (a line), 350 Hz .. 8.4 kHz on the lane's height
+    {
+        const auto rr = riserR.withLeft (gx0).reduced (0.0f, 2.0f);
+        const auto col = LaneCol::forLane (4).withAlpha (es.riserAudible ? 1.0f : 0.3f);
+        if (plan.s.riser > 0.0f)
+        {
+            juce::Path lvl, hz;
+            bool hzStarted = false;
+            lvl.startNewSubPath (xAt (0.0), rr.getBottom());
+            for (int i = 0; i <= 160; ++i)
+            {
+                const double t = plan.len * i / 160.0 - (i == 160 ? 1.0e-6 : 0.0);
+                const float x = xAt (t);
+                const float rlv = plan.riserLevel (t);
+                lvl.lineTo (x, rr.getBottom() - rr.getHeight() * (rlv > 1.0e-4f ? levelOf (rlv) : 0.0f));   // dB, like the hits
+                const float hy = rr.getBottom() - rr.getHeight() * (float) (std::log (plan.riserHz (t) / 350.0f) / std::log (24.0f));
+                if (plan.riserLevel (t) > 1.0e-4f) { if (! hzStarted) { hz.startNewSubPath (x, hy); hzStarted = true; } else hz.lineTo (x, hy); }
+            }
+            lvl.lineTo (xAt (plan.len), rr.getBottom());
+            lvl.closeSubPath();
+            g.setColour (col.withAlpha (0.28f * col.getFloatAlpha())); g.fillPath (lvl);
+            g.setColour (Pal::silk.withAlpha (0.8f * col.getFloatAlpha())); g.strokePath (hz, juce::PathStrokeType (1.2f));   // its band-pass, rising
+        }
+        else
+        {
+            g.setFont (Fonts::led (8.5f, 0.06f)); g.setColour (Pal::silkLo.withAlpha (0.6f));
+            g.drawText ("NO RISER (RISER DIAL OR ITS DICE)", rr.withLeft (xAt (from) + 6.0f), juce::Justification::centredLeft);
+        }
+    }
+
     // ── the selected stretch
     if (selFrom < selTo)
         for (int s = 0; s < numSlots; ++s)
@@ -1171,6 +1340,8 @@ void Timeline::paint (juce::Graphics& g)
                 if (since >= 0.0 && since < 0.6) { const float u = (float) (since / 0.6); glow = (1.0f - u) * (1.0f - u); }
             }
             auto c = slotColour (e.slot, rollSlot);
+            if (e.flags & evFill) c = c.interpolatedWith (juce::Colours::white, 0.35f);   // 1.5: a BAR FILL hit
+            if (pulseG > 0.0f && ((pulseMask >> e.slot) & 1)) glow = juce::jmax (glow, 0.6f * pulseG);
             float alpha = (0.45f + 0.55f * lv) * (plays ? 1.0f : 0.28f);
             if (e.flags & evGrace) alpha *= 0.6f;
             const float bottom = lr.getBottom() - 2.0f;
@@ -1195,6 +1366,31 @@ void Timeline::paint (juce::Graphics& g)
             }
         }
     }
+    // 1.5 per-hit TUNE: an edited lane whose hits have their own tuning shows it as a line (lane centre = 0, +-24 st)
+    if (edits != nullptr)
+        for (int s = 0; s < numSlots; ++s)
+        {
+            if (! edits->edited[(size_t) s]) continue;
+            bool tuned = false;
+            for (auto& h : edits->hits[(size_t) s]) tuned |= std::abs (h.semisOff) > 0.01f && ! (s == fill && rollVoice (plan.s) == fill);
+            if (! tuned) continue;
+            const auto lr = laneR[(size_t) s];
+            juce::Path pth;
+            bool started = false;
+            for (auto& e : plan.events)
+            {
+                if (e.slot != s || (e.flags & evGrace)) continue;
+                const float x = dispX (e.ppq), y = lr.getCentreY() - (lr.getHeight() * 0.45f) * juce::jlimit (-1.0f, 1.0f, e.semis / 24.0f);
+                if (! started) { pth.startNewSubPath (x, y); started = true; } else pth.lineTo (x, y);
+            }
+            g.setColour (Pal::screen.withAlpha (0.85f));
+            g.strokePath (pth, juce::PathStrokeType (3.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour (Pal::silk.withAlpha (0.95f));
+            g.strokePath (pth, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setFont (Fonts::led (8.5f, 0.04f));
+            g.drawText ("TUNE", juce::Rectangle<float> (gx1 - 40.0f, lr.getY() + 1.0f, 36.0f, 9.0f), juce::Justification::centredRight);
+        }
+
     // where a click would add a hit
     if (hover.zone == lane && drag == dragNone && ! isLocked)
     {
@@ -1300,10 +1496,226 @@ void Timeline::paint (juce::Graphics& g)
     g.restoreState();
 }
 
+// ── 1.5: knob dice, icon keys, the RANDOM row, the PRESETS browser ──────────────
+void LockSlider::paint (juce::Graphics& g)
+{
+    juce::Slider::paint (g);
+    if (onRandom && (showDice || isMouseOverOrDragging (true)))
+    {
+        const auto d = diceRect();
+        g.setColour (Pal::screen.withAlpha (0.85f));
+        g.fillRoundedRectangle (d.expanded (1.5f), 3.0f);
+        dice (g, d.reduced (1.0f), (randomLocked && randomLocked()) ? Pal::silkLo : Pal::accent, 1.0f);
+    }
+}
+
+void IconKey::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (on ? Pal::accent.withAlpha (0.22f) : juce::Colour (0xff222326).brighter (over ? 0.15f : 0.0f).darker (down ? 0.2f : 0.0f));
+    g.fillRoundedRectangle (r, 3.0f);
+    const auto c = lockedUpgrade ? Pal::silkLo.withAlpha (0.5f) : on ? Pal::accent : Pal::silkMid.withAlpha (over ? 1.0f : 0.75f);
+    const float sz = juce::jmin (r.getWidth(), r.getHeight()) - 6.0f;
+    if (icon == diceIcon) dice (g, r.withSizeKeepingCentre (sz, sz), c, 1.0f);
+    else padlock (g, r.withSizeKeepingCentre (sz * 0.75f, sz), c, ! on);
+}
+
+juce::Rectangle<float> RandomBar::chipRect (int part) const
+{
+    const float labelW = 66.0f, gap = 5.0f;
+    const float w = ((float) getWidth() - labelW - gap * (roll::rnd::numParts - 1)) / roll::rnd::numParts;
+    return { labelW + part * (w + gap), 2.0f, w, (float) getHeight() - 4.0f };
+}
+
+void RandomBar::pulse (int part)
+{
+    if (part >= 0 && part < roll::rnd::numParts) pulseAt[(size_t) part] = juce::Time::getMillisecondCounterHiRes();
+    repaint();
+}
+
+bool RandomBar::animating() const
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    for (auto t : pulseAt) if (now - t < 700.0) return true;
+    return false;
+}
+
+void RandomBar::paint (juce::Graphics& g)
+{
+    using namespace roll::rnd;
+    auto& p = ed.proc;
+    const bool rl = ! p.canRandom();
+    g.setFont (Fonts::silkBold (13.0f, 0.26f));
+    g.setColour (Pal::silkMid);
+    g.drawText ("RANDOM", juce::Rectangle<float> (0.0f, 0.0f, 64.0f, (float) getHeight()), juce::Justification::centredLeft);
+    if (rl) padlock (g, { 52.0f, getHeight() * 0.5f - 6.0f, 8.0f, 11.0f }, Pal::silkLo);
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    for (int part = 0; part < numParts; ++part)
+    {
+        const auto c = chipRect (part);
+        const bool kept = p.isPartLocked (part), hot = hover == part;
+        const double u = (now - pulseAt[(size_t) part]) / 650.0;
+        const float glow = u >= 0.0 && u < 1.0 ? (float) ((1.0 - u) * (1.0 - u)) : 0.0f;
+        drawScreen (g, c, 4.0f);
+        if (glow > 0.0f) { g.setColour (Pal::accent.withAlpha (0.25f * glow)); g.fillRoundedRectangle (c, 4.0f); }
+        g.setColour (kept ? Pal::accent.withAlpha (0.9f) : Pal::accent.withAlpha (hot ? 0.5f : 0.14f));
+        g.drawRoundedRectangle (c.reduced (0.5f), 4.0f, kept ? 1.5f : 1.0f);
+        padlock (g, lockRect (part), kept ? Pal::accent : Pal::silkLo.withAlpha (hot ? 0.9f : 0.5f), ! kept);
+        g.setFont (Fonts::led (10.0f, 0.04f));
+        const auto nameR = c.withTrimmedLeft (20.0f).withTrimmedRight (21.0f);
+        if (kept || rl) { g.setColour (Pal::silkLo); g.drawFittedText (chipNames[part], nameR.toNearestInt(), juce::Justification::centred, 1, 0.8f); }
+        else glowText (g, chipNames[part], nameR, juce::Justification::centred, Pal::accent.withAlpha (hot ? 1.0f : 0.85f));
+        dice (g, diceRect (part), kept || rl ? Pal::silkLo.withAlpha (0.5f) : (hot ? Pal::accent : Pal::silkMid), 1.1f);
+    }
+}
+
+void RandomBar::mouseMove (const juce::MouseEvent& e)
+{
+    using namespace roll::rnd;
+    int h = -1;
+    for (int part = 0; part < numParts; ++part) if (chipRect (part).contains (e.position)) h = part;
+    if (h != hover) { hover = h; repaint(); }
+    setMouseCursor (h >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    if (h >= 0)
+        setTooltip (lockRect (h).expanded (3.0f).contains (e.position)
+                        ? juce::String ("LOCK ") + partNames[h] + ": RANDOM and NEW ROLL leave it alone"
+                        : juce::String ("RANDOM ") + partNames[h] + ": " + partTips[h] + ". SHIFT-click: a gentler variation. Undo with CMD+Z");
+    else setTooltip ({});
+}
+
+void RandomBar::mouseDown (const juce::MouseEvent& e)
+{
+    for (int part = 0; part < roll::rnd::numParts; ++part)
+    {
+        if (! chipRect (part).contains (e.position)) continue;
+        if (lockRect (part).expanded (3.0f).contains (e.position)) ed.togglePartLock (part);
+        else ed.doRandom (part, e.mods.isShiftDown());
+        return;
+    }
+}
+
+juce::Rectangle<float> PresetBrowser::itemRect (int preset) const
+{
+    const int ng = numGroups + 1;
+    const float pad = 16.0f, gap = 10.0f, top = 58.0f, rowH = 46.0f;
+    const float colW = ((float) getWidth() - 2 * pad - gap * (ng - 1)) / ng;
+    const auto& ps = presets();
+    const int c = ps[(size_t) preset].group;
+    int row = 0;
+    for (int i = 0; i < preset; ++i) if (ps[(size_t) i].group == c) ++row;
+    return { pad + c * (colW + gap), top + row * (rowH + 4.0f), colW, rowH };
+}
+
+int PresetBrowser::itemAt (juce::Point<float> p) const
+{
+    if (closeRect().contains (p)) return -1;
+    for (int i = 0; i < numPresets(); ++i) if (itemRect (i).contains (p)) return i;
+    return -2;
+}
+
+void PresetBrowser::paint (juce::Graphics& g)
+{
+    auto r = getLocalBounds().toFloat();
+    g.setColour (juce::Colours::black.withAlpha (0.55f));
+    g.fillRoundedRectangle (r.translated (0, 4.0f), 6.0f);
+    drawScreen (g, r);
+    g.setColour (Pal::accent.withAlpha (0.4f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 5.0f, 1.0f);
+    const bool u = ed.u();
+    const int cur = ed.proc.currentPreset();
+    g.setFont (Fonts::led (13.0f, 0.14f));
+    glowText (g, "PRESETS", { 16.0f, 12.0f, 120.0f, 18.0f }, juce::Justification::centredLeft, Pal::accent);
+    g.setFont (Fonts::silkMed (12.0f, 0.06f));
+    g.setColour (Pal::silkLo);
+    g.drawText (u ? "A steady roll with bar fills, or one of your 6 reference rolls. One UNDO step; every hit, dial and sound stays editable."
+                  : "Free: GROOVE HOLD, FLAM TURNAROUND, TRIPLET TAG. The other 19 are in the upgrade.",
+                juce::Rectangle<float> (110.0f, 12.0f, r.getWidth() - 240.0f, 18.0f), juce::Justification::centredLeft);
+    {
+        const auto cr = closeRect();
+        const bool hot = hover == -1;
+        g.setColour (Pal::accent.withAlpha (hot ? 0.16f : 0.06f));
+        g.fillRoundedRectangle (cr, cr.getHeight() * 0.5f);
+        g.setColour (Pal::accent.withAlpha (hot ? 0.8f : 0.35f));
+        g.drawRoundedRectangle (cr.reduced (0.5f), cr.getHeight() * 0.5f, 1.0f);
+        g.setFont (Fonts::silkBold (12.0f, 0.2f));
+        g.setColour (hot ? Pal::accent : Pal::silkMid);
+        g.drawText ("CLOSE", cr, juce::Justification::centred);
+    }
+    const auto& ps = presets();
+    for (int c = 0; c <= numGroups; ++c)
+    {
+        int first = 0;
+        while (first < numPresets() && ps[(size_t) first].group != c) ++first;
+        if (first >= numPresets()) continue;
+        const auto ir = itemRect (first);
+        g.setFont (Fonts::silkBold (13.0f, 0.22f));
+        g.setColour (c == groupRefs ? Pal::accent.withAlpha (0.8f) : Pal::silkMid);
+        g.drawText (presetGroupNames[c], juce::Rectangle<float> (ir.getX() + 2.0f, 38.0f, ir.getWidth(), 16.0f), juce::Justification::centredLeft);
+    }
+    for (int i = 0; i < numPresets(); ++i)
+    {
+        const auto ir = itemRect (i);
+        const bool on = i == cur, hot = i == hover, locked = ! ed.proc.presetAllowed (i);
+        g.setColour (Pal::accent.withAlpha (on ? 0.22f : (hot ? 0.12f : 0.05f)));
+        g.fillRoundedRectangle (ir, 4.0f);
+        g.setColour (Pal::accent.withAlpha (on ? 0.9f : (hot ? 0.6f : 0.18f)));
+        g.drawRoundedRectangle (ir.reduced (0.5f), 4.0f, 1.0f);
+        auto t = ir.reduced (9.0f, 4.0f);
+        const auto col = locked ? Pal::silkLo : (on || hot ? Pal::accent : Pal::accent.withAlpha (0.85f));
+        g.setFont (Fonts::led (12.5f, 0.05f));
+        const auto nameRow = t.removeFromTop (16.0f);
+        glowText (g, ps[(size_t) i].name, nameRow, juce::Justification::centredLeft, col);
+        if (locked) padlock (g, { nameRow.getRight() - 9.0f, nameRow.getY() + 2.0f, 9.0f, 11.0f }, Pal::silkLo);
+        else if (ps[(size_t) i].free && ! u) { g.setFont (Fonts::led (8.5f, 0.1f)); g.setColour (Pal::accent); g.drawText ("FREE", nameRow, juce::Justification::centredRight); }
+        g.setFont (Fonts::silkMed (10.5f, 0.02f));
+        g.setColour ((locked ? Pal::silkLo : Pal::silkMid).withAlpha (0.9f));
+        g.drawFittedText (ps[(size_t) i].line, t.toNearestInt(), juce::Justification::topLeft, 2, 0.85f);
+    }
+}
+
+void PresetBrowser::mouseMove (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h != hover) { hover = h; repaint(); }
+    setMouseCursor (h >= -1 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+    setTooltip (h >= 0 ? juce::String (presets()[(size_t) h].line) + " (" + juce::String (juce::roundToInt (presets()[(size_t) h].bpm)) + " BPM)" : juce::String());
+}
+
+void PresetBrowser::mouseDown (const juce::MouseEvent& e)
+{
+    const int h = itemAt (e.position);
+    if (h == -1) { if (onClose) onClose(); return; }
+    if (h >= 0 && onPick) onPick (h);
+}
+
 // ── Slot strips ──────────────────────────────────────────────────────────────
 SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
 {
     for (auto* b : { &key, &modeKey, &prevKey, &nextKey, &similarKey, &muteKey, &soloKey }) addAndMakeVisible (b);
+    addAndMakeVisible (soundDice); addAndMakeVisible (soundLock);
+    soundDice.setTooltip ("RANDOM sound for this slot, one that fits the style (SHIFT: one SIMILAR to this). Level-matched. Undo with CMD+Z");
+    soundLock.setTooltip ("LOCK this sound: RANDOM SOUNDS and NEW ROLL keep it");
+    soundDice.onClick = [this]
+    {
+        if (! ed.proc.canRandom()) { ed.openPro ("RANDOM SOUNDS ARE IN THE UPGRADE"); return; }
+        if (ed.proc.isSoundLocked (slot)) { ed.flash (juce::String (slotNames[slot]) + " IS LOCKED: CLICK ITS PADLOCK TO UNLOCK", true); return; }
+        ed.selectSlot (slot);
+        const bool sim = juce::ModifierKeys::getCurrentModifiers().isShiftDown();
+        if (ed.proc.randomSound (slot, sim))
+        {
+            ed.flash (juce::String (slotNames[slot]) + (sim ? ": A SIMILAR SOUND, " : ": ") + ed.proc.current (slot)->name.toUpperCase() + " (LEVEL-MATCHED)");
+            if (! ed.proc.getEngine().uiActive.load()) ed.proc.previewSlot (slot);
+        }
+        ed.randomRow().pulse (roll::rnd::pSounds);
+        ed.refreshAll();
+    };
+    soundLock.onClick = [this]
+    {
+        if (! ed.proc.canRandom()) { ed.openPro ("LOCKS AND RANDOM ARE IN THE UPGRADE"); return; }
+        ed.proc.setSoundLocked (slot, ! ed.proc.isSoundLocked (slot));
+        ed.flash (juce::String (slotNames[slot]) + (ed.proc.isSoundLocked (slot) ? " SOUND LOCKED: RANDOM SOUNDS + NEW ROLL KEEP IT" : " SOUND UNLOCKED"));
+        ed.refreshAll();
+    };
     addAndMakeVisible (level);
     setMouseCursor (juce::MouseCursor::PointingHandCursor);
     muteKey.setTooltip ("MUTE this sound (CMD-click: unmute all). Undo with CMD+Z");
@@ -1431,6 +1843,7 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
     levelAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, lv[slot], level);
     level.isLocked = [this] { return slot != snare && ! ar::gate::extras (ed.u()); };
     level.onLockedClick = [this] { ed.openPro ("CLAP, CRASH, KICK AND FILLS ARE IN THE UPGRADE"); };
+    ed.wireKnobRandom (level, lv[slot]);
 }
 
 void SlotStrip::resized()
@@ -1446,6 +1859,8 @@ void SlotStrip::resized()
         const auto sc = screenRect().toNearestInt();
         soloKey.setBounds (sc.getRight() - 26, sc.getY() + 5, 22, 18);
         muteKey.setBounds (sc.getRight() - 50, sc.getY() + 5, 22, 18);
+        soundDice.setBounds (sc.getRight() - 76, sc.getY() + 5, 22, 18);   // 1.5: this sound's RANDOM + LOCK
+        soundLock.setBounds (sc.getRight() - 100, sc.getY() + 5, 22, 18);
     }
     row.removeFromRight (6);
     prevKey.setBounds (row.removeFromLeft (38));
@@ -1495,6 +1910,9 @@ void SlotStrip::refresh()
     soloKey.getProperties().set ("lampState", p.isSoloed (slot));
     muteKey.setToggleState (p.isMuted (slot), juce::dontSendNotification);
     soloKey.setToggleState (p.isSoloed (slot), juce::dontSendNotification);
+    soundLock.on = p.isSoundLocked (slot);
+    soundDice.lockedUpgrade = soundLock.lockedUpgrade = ! p.canRandom();
+    soundDice.repaint(); soundLock.repaint();
     repaint();
 }
 
@@ -1520,7 +1938,7 @@ void SlotStrip::paint (juce::Graphics& g)
     juce::String name = smp != nullptr ? smp->name : "-";
     if (src.path.isNotEmpty() && smp != nullptr && smp->path != src.path) name = juce::File (src.path).getFileNameWithoutExtension() + " (MISSING)";
     g.setFont (Fonts::led (15.0f, 0.02f));
-    const auto textR = scr.reduced (10.0f, 5.0f).withTrimmedRight (52.0f);
+    const auto textR = scr.reduced (10.0f, 5.0f).withTrimmedRight (100.0f);
     glowText (g, name.toUpperCase(), textR.withHeight (20.0f), juce::Justification::centredLeft,
               (locked ? Pal::silkLo : Pal::accent).withAlpha (audible ? 1.0f : 0.4f));
     const auto bi = p.browseInfo (slot);
@@ -1553,7 +1971,7 @@ void SlotStrip::filesDropped (const juce::StringArray& files, int, int)
 }
 
 // ── Editor ───────────────────────────────────────────────────────────────────
-static constexpr int ctlY = 330, soundsY = 548, bottomY = 772;
+static constexpr int ctlY = 374, soundsY = 592, bottomY = 816;   // 1.5: +44 (the RANDOM row)
 
 AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcessor& p)
     : juce::AudioProcessorEditor (p), proc (p), timeline (*this), proPanel (p), finderOverlay (*this)
@@ -1566,6 +1984,14 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
     for (auto& k : lengthKeys) addAndMakeVisible (k);
     addAndMakeVisible (audioKey); addAndMakeVisible (midiOutKey);
     addAndMakeVisible (timeline);
+    addAndMakeVisible (randomBar);
+    addAndMakeVisible (presetsKey); addAndMakeVisible (newRollKey);
+    newRollKey.getProperties().set ("lit", true);
+    newRollKey.setTooltip ("NEW ROLL: a complete pro roll for this style in one press (roll, bar fills, end fill, clap, perc, kick, crash, riser, rises, swing, sounds). "
+                           "Locked parts and muted lanes stay; your edits win. SHIFT: a gentler variation. One UNDO step");
+    presetsKey.setTooltip ("PRESETS: steady rolls with bar fills for every genre, and your 6 reference rolls");
+    newRollKey.onClick = [this] { doNewRoll (juce::ModifierKeys::getCurrentModifiers().isShiftDown()); };
+    presetsKey.onClick = [this] { showPresets (! presetBrowser.isVisible()); };
     for (int s = 0; s < numSlots; ++s) addAndMakeVisible (strips.add (new SlotStrip (*this, s)));
     buildSoundControls();
 
@@ -1691,6 +2117,9 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         };
     }
 
+    addChildComponent (presetBrowser);
+    presetBrowser.onPick = [this] (int i) { pickPreset (i); };
+    presetBrowser.onClose = [this] { showPresets (false); };
     addChildComponent (browser);
     browser.onPick = [this] (int st)
     {
@@ -1726,6 +2155,96 @@ void AutoRollAudioProcessorEditor::configureKnob (LockSlider& s, const char* id,
     s.isLocked = locked;
     s.onLockedClick = [this, why] { openPro (why); };
     atts.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id, s));
+    wireKnobRandom (s, id);
+}
+
+void AutoRollAudioProcessorEditor::wireKnobRandom (LockSlider& s, const juce::String& id)
+{
+    s.randomLocked = [this] { return ! proc.canRandom(); };
+    auto prevLocked = s.onLockedClick;
+    s.onLockedClick = [this, prevLocked, &s]
+    {
+        if (s.isLocked && s.isLocked()) { if (prevLocked) prevLocked(); return; }
+        openPro ("THE KNOB DICE (OPTION-CLICK) IS IN THE UPGRADE");
+    };
+    s.onRandom = [this, id, &s]
+    {
+        if (proc.randomKnob (id))
+        {
+            auto* prm = proc.apvts.getParameter (id);
+            flash ("RANDOM " + (prm != nullptr ? prm->getName (40).toUpperCase() : id.toUpperCase()) + ": "
+                   + (prm != nullptr ? prm->getCurrentValueAsText().toUpperCase() + " " + prm->getLabel().toUpperCase() : juce::String())
+                   + "  (WITHIN THE STYLE'S REAL RANGE, CMD+Z UNDOES)");
+            s.repaint();
+            refreshAll();
+        }
+    };
+}
+
+// ── 1.5 RANDOM, NEW ROLL, locks, presets ─────────────────────────────────────
+void AutoRollAudioProcessorEditor::doRandom (int part, bool gentle)
+{
+    using namespace roll::rnd;
+    if (! proc.canRandom()) { openPro ("RANDOM IS IN THE UPGRADE"); return; }
+    if (proc.isPartLocked (part)) { flash (juce::String (partNames[part]) + " IS LOCKED: CLICK ITS PADLOCK TO UNLOCK", true); return; }
+    if (proc.randomPart (part, gentle))
+    {
+        flash (juce::String (partNames[part]) + (gentle ? " (GENTLER): " : ": ") + proc.describePart (part));
+        randomBar.pulse (part);
+        const unsigned lanes = part == pRoll || part == pBarFills || part == pSwing ? (1u << rollVoice (proc.uiPlan().s)) | (1u << clap)
+                             : part == pEndFill ? (1u << snare) | (1u << fill) : part == pClap ? 1u << clap : part == pPerc ? 1u << fill
+                             : part == pKick ? 1u << kick : part == pCrash ? 1u << crash : part == pRiser ? 1u << AutoRollAudioProcessor::riserLane
+                             : part == pRise ? 0x3fu : 0u;
+        timeline.pulseLanes (lanes);
+        if (part == pSounds && ! proc.getEngine().uiActive.load()) proc.previewSlot (snare);
+    }
+    refreshAll();
+}
+
+void AutoRollAudioProcessorEditor::doNewRoll (bool gentle)
+{
+    if (! proc.canRandom()) { openPro ("NEW ROLL IS IN THE UPGRADE"); return; }
+    if (proc.newRoll (gentle))
+    {
+        const auto& pl = proc.uiPlan();
+        flash (juce::String (gentle ? "NEW ROLL (GENTLER): " : "NEW ROLL: ") + juce::String (styles[juce::jlimit (0, numStyles - 1, (int) std::lround (proc.param ("style")))].name)
+               + ", " + proc.describePart (roll::rnd::pRoll) + (pl.s.barFills > 0 ? ", BAR FILLS " + proc.describePart (roll::rnd::pBarFills) : juce::String())
+               + ". CMD+Z UNDOES");
+        for (int p = 0; p < roll::rnd::numParts; ++p) if (! proc.isPartLocked (p)) randomBar.pulse (p);
+        timeline.pulseLanes (0x3fu);
+    }
+    timeline.clearSelection();
+    refreshAll();
+}
+
+void AutoRollAudioProcessorEditor::togglePartLock (int part)
+{
+    using namespace roll::rnd;
+    if (! proc.canRandom()) { openPro ("LOCKS AND RANDOM ARE IN THE UPGRADE"); return; }
+    proc.setPartLocked (part, ! proc.isPartLocked (part));
+    flash (proc.isPartLocked (part) ? juce::String (partNames[part]) + " LOCKED: RANDOM AND NEW ROLL LEAVE IT ALONE" : juce::String (partNames[part]) + " UNLOCKED");
+    refreshAll();
+}
+
+void AutoRollAudioProcessorEditor::pickPreset (int i)
+{
+    if (! proc.presetAllowed (i)) { openPro ("19 MORE PRESETS (AND YOUR 6 REFERENCE ROLLS) ARE IN THE UPGRADE"); return; }
+    proc.loadPreset (i);
+    timeline.clearSelection();
+    flash ("PRESET " + juce::String (presets()[(size_t) i].name) + ". EVERYTHING STAYS EDITABLE; CMD+Z UNDOES");
+    timeline.pulseLanes (0x3fu);
+    showPresets (false);
+    refreshAll();
+}
+
+void AutoRollAudioProcessorEditor::showPresets (bool show)
+{
+    if (show) showBrowser (false);
+    presetBrowser.setVisible (show);
+    presetsKey.setToggleState (show, juce::dontSendNotification);
+    if (show) presetBrowser.toFront (false);
+    proPanel.toFront (false);
+    repaint();
 }
 
 void AutoRollAudioProcessorEditor::pickStyle (int st)
@@ -1739,6 +2258,7 @@ void AutoRollAudioProcessorEditor::pickStyle (int st)
 
 void AutoRollAudioProcessorEditor::showBrowser (bool show)
 {
+    if (show && presetBrowser.isVisible()) { presetBrowser.setVisible (false); presetsKey.setToggleState (false, juce::dontSendNotification); }
     browser.setVisible (show);
     if (show) browser.toFront (false);
     proPanel.toFront (false);   // the upgrade panel (if it opens) stays on top
@@ -1800,6 +2320,7 @@ void AutoRollAudioProcessorEditor::buildSoundControls()
             c.atts.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, id (ks[i]), k));
             k.setDoubleClickReturnValue (true, defs[i]);
             k.onValueChange = [this] { timeline.repaint(); repaint (soundArea); };
+            wireKnobRandom (k, id (ks[i]));
         }
         auto key = [this, slot, locked] (juce::TextButton& b, int k, const juce::String& tip)
         {
@@ -1864,6 +2385,8 @@ void AutoRollAudioProcessorEditor::updateKeys()
     filterTypeKey.setButtonText (lowPass ? "FILTER LOW-PASS OPENS" : "FILTER HIGH-PASS UP");
     filterTypeKey.setToggleState (lowPass, juce::dontSendNotification);
     filterTypeKey.getProperties().set ("locked", ! ar::gate::rise (u()));
+    newRollKey.getProperties().set ("locked", ! proc.canRandom());
+    presetsKey.setToggleState (presetBrowser.isVisible(), juce::dontSendNotification);
     licenceButton.setButtonText (proc.licenceInfo.buttonText());
     licenceButton.getProperties().set ("lit", ! proc.licenceInfo.unlocked());
     for (auto* k : { &audioKey, &midiOutKey }) k->getProperties().set ("locked", ! ar::gate::drag (u()));
@@ -1893,15 +2416,20 @@ void AutoRollAudioProcessorEditor::timerCallback()
     if (++tick % 6 == 0) { updateKeys(); for (auto* s : strips) s->refresh(); repaint (styleArea); repaint (barArea); }
     timeline.tick();
     timeline.repaint();
+    if (randomBar.animating() || tick % 6 == 0) randomBar.repaint();
 }
 
 void AutoRollAudioProcessorEditor::resized()
 {
-    stylePrev.setBounds (300, 36, 44, 50);
-    styleArea = { 352, 30, 420, 62 };
-    styleNext.setBounds (780, 36, 44, 50);
-    licenceButton.setBounds (W - padX - 260, 38, 260, 46);
-    timeline.setBounds (padX, 112, W - 2 * padX, 196);
+    // 1.5 top row: STYLE, PRESETS, the big NEW ROLL key, the licence
+    stylePrev.setBounds (268, 36, 40, 50);
+    styleArea = { 314, 30, 344, 62 };
+    styleNext.setBounds (664, 36, 40, 50);
+    presetsKey.setBounds (716, 38, 108, 46);
+    newRollKey.setBounds (834, 34, 148, 54);
+    licenceButton.setBounds (W - padX - 150, 38, 150, 46);
+    timeline.setBounds (padX, 112, W - 2 * padX, 212);
+    randomBar.setBounds (padX, 330, W - 2 * padX, 32);
 
     // TRIGGER
     atBarKey.setBounds (padX, ctlY + 14, 128, 42);
@@ -1950,7 +2478,8 @@ void AutoRollAudioProcessorEditor::resized()
     outputKnob.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
     outputKnob.setPopupDisplayEnabled (true, true, this);
 
-    browser.setBounds (padX - 6, 104, W - 2 * padX + 12, 212);   // over the timeline
+    browser.setBounds (padX - 6, 104, W - 2 * padX + 12, 228);   // over the timeline
+    presetBrowser.setBounds (padX - 6, 104, W - 2 * padX + 12, 430);
     proPanel.setBounds (getLocalBounds());
     finderOverlay.setBounds (getLocalBounds());
     renderBackground();
@@ -2033,7 +2562,12 @@ void AutoRollAudioProcessorEditor::paint (juce::Graphics& g)
     if (styleLocked) padlock (g, { sa.getX() + textWidth (Fonts::silkBold (24.0f, 0.12f), styles[st].name) + 10.0f, sa.getY() + 8.0f, 11.0f, 14.0f }, Pal::silkLo);
     g.setFont (Fonts::led (12.0f, 0.03f));
     g.setColour (Pal::silkMid);
-    g.drawFittedText (styles[st].line, sa.withTrimmedTop (30.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+    if (proc.currentPreset() >= 0)   // 1.5: the preset it came from
+    {
+        g.setColour (Pal::accent.withAlpha (0.85f));
+        g.drawFittedText ("PRESET: " + juce::String (presets()[(size_t) proc.currentPreset()].name), sa.withTrimmedTop (30.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
+    }
+    else g.drawFittedText (styles[st].line, sa.withTrimmedTop (30.0f).toNearestInt(), juce::Justification::centredLeft, 1, 0.8f);
     g.setFont (Fonts::led (10.5f, 0.06f));
     g.setColour (Pal::silkLo);
     g.drawText (juce::String (st + 1) + "/" + juce::String (numStyles), sa.withWidth (sa.getWidth()).toNearestInt(), juce::Justification::topRight);
@@ -2081,7 +2615,7 @@ void AutoRollAudioProcessorEditor::paint (juce::Graphics& g)
     }
     else if (proc.audition.load()) foot = "AUDITION loops the roll while your DAW is stopped. Press play in the DAW to hear it at the drop bar.";
     else if (u()) foot = "Click NEXT while it plays to swap the sound in time. Drop a sample on a slot to use your own.";
-    else foot = "Free: the tech house roll, built-in snare, length, rates and velocity. UPGRADE for styles, rises, kick, crash, fills and DRUM FINDER.";
+    else foot = "Free: the tech house roll, 3 presets, built-in snare, length, rates and velocity. UPGRADE for NEW ROLL, RANDOM, styles, presets and DRUM FINDER.";
     g.drawFittedText (foot, juce::Rectangle<int> (padX + 470, soundsY - 2, W - 2 * padX - 176 - 480, 18), juce::Justification::centredLeft, 1, 0.7f);
 
     // 1.4 SOUND strip: the selected sound's name, its controls' names and values
@@ -2215,6 +2749,7 @@ void AutoRollAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
     if (styleArea.contains (e.getPosition())) showBrowser (! browser.isVisible());
     else if (browser.isVisible()) showBrowser (false);
+    else if (presetBrowser.isVisible()) showPresets (false);
     grabKeyboardFocus();
 }
 

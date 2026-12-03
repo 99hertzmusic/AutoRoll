@@ -6,6 +6,10 @@
 //   AutoRollTest styles <outdir>      1.1: every style as an 8-bar build into a drop (+ the near-twins back to back)
 //   AutoRollTest golden               prints the original 5 styles' render hashes (goldenHashes)
 //   AutoRollTest render <style> <bpm> <bars> <out.wav>   one style's build (at least <bars>) into the drop + 2 bars
+//   AutoRollTest t15 <outdir>        1.5: bar fills, RANDOM / NEW ROLL, RANDOM SOUNDS, presets, riser lane (Test/Tests15.h)
+//   AutoRollTest quality             1.5: 30 NEW ROLLs per style against the real-build stats (pass rate per style)
+//   AutoRollTest review15 <outdir>   1.5: one WAV per preset, the reference renders, 3 NEW ROLLs per main genre
+//   AutoRollTest ui15 <outdir>       1.5: the RANDOM / NEW ROLL / presets / riser lane snapshots
 //   AutoRollTest ui <outdir>          (also writes ui-8-drum-finder*.png: DRUM FINDER open on a slot)
 // Tests: roll timing curves (STEPS / SMOOTH / swing / fills / gap / drop / time signatures), sample-accurate sync
 // across block sizes, cycle loops (host-split and mid-block), jumps, no clicks (sine-probe second difference), free
@@ -1767,12 +1771,15 @@ static void cpuTest()
     expect (ms < secs * 1000.0 * 0.05, "trance 16 bars to 1/64 + clap + riser + everything: " + juce::String (100.0 * ms / (secs * 1000.0), 2) + "% of real time (under 5%)");
 }
 
+#include "Tests15.h"
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
     if (argc < 2) { std::printf ("usage: AutoRollTest <outdir> [quick] | ui <outdir> | demos <outdir>\n"); return 2; }
     const juce::String mode (argv[1]);
-    const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "sound" || mode == "styles" || mode == "golden" || mode == "render";
+    const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "sound" || mode == "styles" || mode == "golden" || mode == "render"
+                     || mode == "t15" || mode == "quality" || mode == "review15" || mode == "ui15";
     const juce::File outDir (sub ? juce::File::getCurrentWorkingDirectory().getChildFile (argc > 2 ? argv[2] : ".")
                                  : juce::File::getCurrentWorkingDirectory().getChildFile (mode));
     if (mode != "render") outDir.createDirectory();
@@ -1780,7 +1787,15 @@ int main (int argc, char** argv)
     finderDir.deleteRecursively();
     setenv ("AUTODRUMS_DATA_DIR", finderDir.getFullPathName().toRawUTF8(), 1);   // never touch the real AutoDrums index in tests
 
-    if (mode == "ui") { snapshots (outDir); return 0; }
+    if (mode == "ui") { snapshots (outDir); t15::snapshots15 (outDir); return 0; }
+    if (mode == "ui15") { t15::snapshots15 (outDir); return 0; }
+    if (mode == "quality") { t15::qualityTests(); std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1; }
+    if (mode == "review15") { t15::reviewRenders (outDir); return 0; }
+    if (mode == "t15")
+    {
+        t15::planTests15(); t15::editTests15(); t15::randomTests (outDir); t15::soundTests15 (outDir); t15::presetTests(); t15::riserAndSessionTests();
+        std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1;
+    }
     if (mode == "dbg")
     {
         auto p = makeProc (hz::LicenceInfo::pro, 44100.0);
@@ -1824,7 +1839,15 @@ int main (int argc, char** argv)
     soundTests (outDir);
     demos (outDir);
     cpuTest();
-    if (argc < 3 || juce::String (argv[2]) != "quick") snapshots (outDir);
+    // 1.5
+    t15::planTests15();
+    t15::editTests15();
+    t15::randomTests (outDir);
+    t15::soundTests15 (outDir);
+    t15::presetTests();
+    t15::riserAndSessionTests();
+    t15::qualityTests();
+    if (argc < 3 || juce::String (argv[2]) != "quick") { snapshots (outDir); t15::snapshots15 (outDir); }
     if (hztest::env ("HZ_KEY_PRO").isNotEmpty())
         hztest::runLicenceTests<APP> ("autoroll", [] (APP& p) { return p.unlocked.load(); });
     else

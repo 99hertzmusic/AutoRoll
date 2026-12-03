@@ -30,6 +30,10 @@ enum VelShape : int { velRamp = 0, velAccents, velWave, numVelShapes };     // t
 enum FilterMode : int { filterHighPass = 0, filterLowPass };                // FILTER: a low-cut sweeping up / a low-pass opening
 enum Triplets : int { tripletOff = 0, tripletEnd, tripletAll };   // the last rate step only, or every step from 1/8 up
 enum FillType : int { fillNone = 0, fillFlam, fillToms, fillReverse, fillGap };
+// 1.5 BAR FILLS: little fills at the end of every 1 / 2 / 4 bars of the roll (counted back from the drop), measured on
+// 121 real fills (TO CHECK/96: fills.csv) and the bar-end fills of 104 drum loops (loops_barfills.csv).
+enum BarFillRate : int { bf16 = 0, bf16T, bf32, bf8T, bfFlams, bfPickup, numBarFillRates };
+enum BarFillVoice : int { bfRollVoice = 0, bfPerc, bfClap };
 
 inline constexpr int lengthChoices[] = { 1, 2, 4, 8, 16 };          // bars
 inline constexpr int startChoices[]  = { 2, 4, 8, 16 };             // 1/2, 1/4, 1/8, 1/16 notes
@@ -37,6 +41,9 @@ inline constexpr int endChoices[]    = { 8, 16, 32, 64 };           // 1/8 ... 1
 inline constexpr double fillBeats[]  = { 0.5, 1.0, 2.0, -1.0 };     // -1 = one bar
 inline constexpr int kickRollChoices[] = { 1, 2, 4 };               // bars of kick roll before the drop
 inline constexpr int crashBuildChoices[] = { 0, 1, 2 };             // bars of quarter-note crashes before the drop
+inline constexpr int barFillEvery[] = { 0, 4, 2, 1 };       // BAR FILLS choice -> every N bars (0 off)
+inline constexpr double barFillBeats[] = { 0.5, 1.0, 2.0 };  // BAR FILLS length
+inline constexpr int riserLenBars[] = { 0, 4, 2, 1 };        // RISER length (0 = the whole roll)
 inline constexpr int maxEvents = 6000;
 
 struct Settings
@@ -65,6 +72,15 @@ struct Settings
     int filterMode = filterHighPass;   // 1.2: FILTER is a high-pass sweeping up, or a low-pass opening (hard house)
     int crashBuild = 0;        // 1.2: bars of crashes on every quarter note before the drop (0 = off)
     int kickRollBars = 2;      // 1.2: KICK ROLL length (kickRollEnd / kickRollHit)
+    // 1.5 (defaults = 1.4 exactly)
+    int barFills = 0;          // BAR FILLS: index into barFillEvery (0 off, every 4 / 2 / 1 bars)
+    int barFillLen = 1;        // index into barFillBeats
+    int barFillRate = bf16;
+    int barFillVoice = bfRollVoice;
+    bool barFillGrow = false;  // GROWS: every bar and twice as long in the last quarter of the roll (denser into the drop)
+    int crashLead = 0;         // before the 1/4 crashes: 0 one a bar for 2 bars (1.2), 1 every 2 bars then every bar, 2 nothing
+    int kickFast = 0;          // the kick roll's 1/16 part: 0 the last 2 beats (1.2), 1 the last beat, 2 the last bar
+    int riserLen = 0;          // index into riserLenBars
     double beatsPerBar = 4.0;  // quarter notes per bar (4/4 = 4, 3/4 = 3, 6/8 = 3)
     double bpm = 126.0;        // only for things set in milliseconds (flam spacing) and level compensation
 
@@ -75,12 +91,14 @@ struct Settings
             && space == o.space && width == o.width && clap == o.clap && crash == o.crash && kick == o.kick && fill == o.fill
             && fillLen == o.fillLen && riser == o.riser && triplet == o.triplet && voice == o.voice && kickRoll == o.kickRoll
             && velShape == o.velShape && filterMode == o.filterMode && crashBuild == o.crashBuild && kickRollBars == o.kickRollBars
+            && barFills == o.barFills && barFillLen == o.barFillLen && barFillRate == o.barFillRate && barFillVoice == o.barFillVoice
+            && barFillGrow == o.barFillGrow && crashLead == o.crashLead && kickFast == o.kickFast && riserLen == o.riserLen
             && beatsPerBar == o.beatsPerBar && std::abs (bpm - o.bpm) < 0.25;
     }
     bool operator!= (const Settings& o) const { return ! (*this == o); }
 };
 
-enum EventFlags : uint8_t { evRoll = 1, evGrace = 2, evReverse = 4, evLayer = 8 };
+enum EventFlags : uint8_t { evRoll = 1, evGrace = 2, evReverse = 4, evLayer = 8, evFill = 16 };   // evFill: a 1.5 BAR FILL hit
 
 struct Event
 {
@@ -144,8 +162,16 @@ struct Plan
     }
     float send (double rel) const   { rel = src (rel); return inRoll (rel) ? (float) (s.space * std::pow (progress (rel), 1.4)) : 0.0f; }
     float spread (double rel) const { rel = src (rel); return inRoll (rel) ? (float) (s.width * progress (rel)) : 0.0f; }
-    float riserLevel (double rel) const { rel = src (rel); return inRoll (rel) && rel >= markFrom && rel < markTo ? (float) (s.riser * std::pow (progress (rel), 2.0)) : 0.0f; }
-    float riserHz (double rel) const { rel = src (rel); return (float) (350.0 * std::pow (24.0, progress (rel))); }
+    // 1.5 RISER length: the riser can start 4 / 2 / 1 bars before the drop (0 = over the whole roll, as before)
+    double riserProgress (double rel) const
+    {
+        if (s.riserLen <= 0) return progress (rel);
+        if (rel < 0.0 || rel >= len) return 0.0;
+        const double span = std::min (len, riserLenBars[std::clamp (s.riserLen, 0, 3)] * s.beatsPerBar);
+        return std::clamp ((rel - (len - span)) / std::max (1.0e-9, span), 0.0, 1.0);
+    }
+    float riserLevel (double rel) const { rel = src (rel); return inRoll (rel) && rel >= markFrom && rel < markTo ? (float) (s.riser * std::pow (riserProgress (rel), 2.0)) : 0.0f; }
+    float riserHz (double rel) const { rel = src (rel); return (float) (350.0 * std::pow (24.0, riserProgress (rel))); }
     // 0 inside the GAP, else 1
     float gate (double rel) const { rel = src (rel); return s.fill == fillGap && rel >= fillStart && rel < len ? 0.0f : 1.0f; }
 };
@@ -275,6 +301,37 @@ inline void build (const Settings& in, Plan& p)
         return dbToGain ((float) (s.velStartDb * (1.0 - std::pow (x, 1.3))));
     };
 
+    // ── 1.5 BAR FILLS: where they go (fixed arrays: this runs on the audio thread when a setting changes) ──
+    double winA[64] {}, winB[64] {};
+    int numWin = 0;
+    const int every = barFillEvery[std::clamp (s.barFills, 0, 3)];
+    if (every > 0)
+    {
+        const double bar = s.beatsPerBar;
+        const int nb = std::max (1, s.lengthBars);
+        const int lastQuarter = std::max (1, nb / 4);
+        const double baseLen = barFillBeats[std::clamp (s.barFillLen, 0, 2)];
+        const int rate = std::clamp (s.barFillRate, 0, (int) numBarFillRates - 1);
+        const double rateStep = rate == bf16 ? 0.25 : rate == bf16T ? 1.0 / 6.0 : rate == bf32 ? 0.125 : rate == bf8T ? 1.0 / 3.0 : 0.25;
+        for (int b = 1; b < nb && numWin < 64; ++b)   // the bar ends before the drop (the drop's own bar end is the END FILL's)
+        {
+            const int fromEnd = nb - b;
+            const bool late = s.barFillGrow && nb >= 4 && fromEnd <= lastQuarter;
+            if (! late && fromEnd % every != 0) continue;
+            const double wb = b * bar, wl = std::min (bar, late ? baseLen * 2.0 : baseLen), wa = wb - wl;
+            if (wa < 0.0 || wb > p.fillStart + 1.0e-9) continue;            // keep clear of the END FILL / GAP
+            // the roll there: if it already runs as fast as the fill, a fill adds nothing
+            double step = 1.0e9;
+            for (size_t i = 0; i + 1 < times.size(); ++i)
+                if (times[i + 1] > wa + 1.0e-9) { step = times[i + 1] - times[i]; break; }
+            const bool texture = rate == bfFlams || rate == bfPickup;   // flams / a pickup also work over a steady 1/16
+            if (texture ? step < 0.25 - 1.0e-9 : step <= rateStep + 1.0e-9) continue;
+            winA[numWin] = wa; winB[numWin] = wb; ++numWin;
+        }
+    }
+    // (a roll hit less than a 1/64 before a fill would flam against its first hit: it steps aside too)
+    auto inWin = [&] (double t) { for (int w = 0; w < numWin; ++w) if (t > winA[w] - 0.0625 + 1.0e-9 && t < winB[w] - 1.0e-9) return true; return false; };
+
     // ── The roll ──
     const int voice = rollVoice (s);
     double lastKickRoll = -1.0e9;
@@ -282,6 +339,7 @@ inline void build (const Settings& in, Plan& p)
     {
         const double t = times[i];
         if (fillQ > 0.0 && t >= p.fillStart - 1.0e-9) continue;   // the fill / gap replaces the roll here
+        if (numWin > 0 && inWin (t)) continue;                     // 1.5: a bar fill replaces the roll here
         const double next = i + 1 < times.size() ? times[i + 1] : p.len;
         const double gapSec = std::max (1.0e-3, (next - t) / qPerSec);
         // Overlapping hits add up: keep fast sections from jumping in level (the ramp still rises).
@@ -311,6 +369,60 @@ inline void build (const Settings& in, Plan& p)
             if (gapSec < 0.07) c.gain *= 0.7f;
             c.pan = -e.pan * 0.6f;
             push (c);
+        }
+    }
+
+    // ── 1.5 BAR FILLS: the fill hits. Measured (fills.csv): mostly 1/16 (1/16T and 1/8T in garage), flams in most tech
+    // house / hard dance fills, 3-hit pickups in DnB; levels flat-ish around the build with the beat accented and a small
+    // crescendo into the bar line. On the roll's sound, on PERC (a tom-style run, high to low) or on the CLAP.
+    for (int w = 0; w < numWin; ++w)
+    {
+        const double a = winA[w], b = winB[w], wl = b - a;
+        const int rate = std::clamp (s.barFillRate, 0, (int) numBarFillRates - 1);
+        const int fv = s.barFillVoice == bfPerc ? (int) fill : s.barFillVoice == bfClap ? (int) clap : voice;
+        double ts[64]; float db[64]; bool flam[64] {}; int n = 0;
+        if (rate == bfPickup)
+        {
+            const int k = wl >= 0.75 ? 3 : 2;
+            for (int j = k; j >= 1 && n < 64; --j) { ts[n] = b - j * 0.25; db[n] = -2.0f * (float) (j - 1); ++n; }
+        }
+        else if (rate == bfFlams)
+        {
+            for (double t = a; t < b - 1.0e-9 && n < 64; t += 0.5) { ts[n] = t; db[n] = 0.0f; flam[n] = true; ++n; }
+        }
+        else
+        {
+            const double step = rate == bf16 ? 0.25 : rate == bf16T ? 1.0 / 6.0 : rate == bf32 ? 0.125 : 1.0 / 3.0;
+            const long j0 = (long) std::llround (a / step);
+            for (long j = j0; n < 64; ++j)
+            {
+                double t = j * step;
+                if (t >= b - 1.0e-9) break;
+                if (rate == bf16 && s.swing > 0.5f && (j & 1)) t += ((double) s.swing - 0.5) * 2.0 * step;
+                const double ph = t - std::floor (t + 1.0e-9);
+                const float acc = std::abs (ph) < 1.0e-6 || std::abs (ph - 1.0) < 1.0e-6 ? 0.0f : -2.0f;   // the beat accented
+                ts[n] = t; db[n] = acc - 3.0f * (float) (1.0 - (t - a) / std::max (1.0e-9, wl)); ++n;      // + a small crescendo
+            }
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = ts[i], x = t / p.len;
+            const double next = i + 1 < n ? ts[i + 1] : b;
+            const double gapSec = std::max (1.0e-3, (next - t) / qPerSec);
+            const float comp = (float) std::clamp (std::pow (gapSec / 0.12, 0.25), 0.7, 1.0);
+            Event e;
+            e.ppq = t; e.slot = fv; e.flags = evRoll | evFill;
+            e.gain = std::min (1.0f, rampGain (t) * comp * dbToGain (db[i]));
+            e.semis = (float) (s.pitch * std::pow (x, 2.0));
+            if (fv == fill) e.semis += (float) (4.0 - 11.0 * (n > 1 ? (double) i / (n - 1) : 0.0));   // perc: a run, high to low
+            e.pan = (float) ((i & 1) ? 1.0 : -1.0) * (float) (s.width * x);
+            if (flam[i])
+            {
+                Event g = e;   // the grace note, 18 ms before
+                g.ppq = t - 0.018 * qPerSec; g.gain = e.gain * 0.4f; g.flags = evGrace | evFill; g.pan = -e.pan;
+                if (g.ppq >= 0.0) push (g);
+            }
+            push (e);
         }
     }
 
@@ -374,7 +486,7 @@ inline void build (const Settings& in, Plan& p)
         // beats (tech house DS_GTH3: 1/8 from 5 beats out, 1/16 the last 1-2; house DS_VSH2: 1/16 the last 4.7 beats;
         // speed garage projects: 1/8 for the last 1-2 bars). KICK ROLL = how many bars; 1/16 for the last 2 beats.
         const double from = std::max (0.0, p.len - std::clamp (s.kickRollBars, 1, 8) * bar);
-        const double fast = std::max (from, p.len - 2.0);
+        const double fast = std::max (from, p.len - (s.kickFast == 1 ? 1.0 : s.kickFast == 2 ? bar : 2.0));   // 1.5: where the 1/16 starts
         int i = 0;
         for (double t = from; t < p.len - 1.0e-9; t += (t >= fast - 1.0e-9 ? 0.25 : 0.5), ++i)
             addKick (t, rampGain (t) * 0.95f * dbToGain ((i & 1) && t < fast ? -1.5f : 0.0f));
@@ -409,9 +521,18 @@ inline void build (const Settings& in, Plan& p)
             e.gain = rampGain (t) * 0.8f;
             push (e);
         }
-        for (double t = from - 2.0 * bar; t >= 0.0 && t < from - 1.0e-9; t += bar)   // one a bar just before
+        auto lead = [&] (double t) { Event e; e.ppq = t; e.slot = crash; e.flags = evLayer; e.gain = rampGain (t) * 0.7f; push (e); };
+        if (s.crashLead == 0)
         {
-            Event e; e.ppq = t; e.slot = crash; e.flags = evLayer; e.gain = rampGain (t) * 0.7f; push (e);
+            for (double t = from - 2.0 * bar; t >= 0.0 && t < from - 1.0e-9; t += bar) lead (t);   // one a bar just before
+        }
+        else if (s.crashLead == 1)
+        {
+            // 1.5 (hard house projects, Precision TH crash build): every 2 bars, then every bar for the 2 bars before
+            for (double t = from - 2.0 * bar; t < from - 1.0e-9; t += bar) if (t >= 0.0) lead (t);
+            int k = 0; double early[64];
+            for (double t = from - 4.0 * bar; t >= -1.0e-9 && k < 64; t -= 2.0 * bar) early[k++] = std::max (0.0, t);
+            while (k > 0) lead (early[--k]);
         }
     }
 

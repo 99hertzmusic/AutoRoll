@@ -48,6 +48,11 @@ struct Edits
     double madeLen = 0.0;                  // roll length (quarter notes) the hits / markers were placed at
     double markFrom = -1.0, markTo = -1.0; // relative to the roll start at madeLen; -1 = at the roll start / on the drop
 
+    // 1.5: where YOU edited each lane (add / move / delete / level / tune / SET STEP), same timeline as the hits. RANDOM,
+    // NEW ROLL and presets re-make a lane around these stretches: your edits win where they overlap. A lane edited
+    // before 1.5 (no record) counts as yours from end to end.
+    std::array<std::vector<std::pair<double, double>>, numSlots> spans;
+
     bool anyLane() const { for (bool e : edited) if (e) return true; return false; }
     bool hasMarkers() const { return markFrom >= 0.0 || markTo >= 0.0; }
     bool any() const { return anyLane() || hasMarkers(); }
@@ -205,9 +210,32 @@ inline void normalise (Edits& ed, double len)
     const double shift = len - ed.madeLen;
     if (std::abs (shift) < 1.0e-12) return;
     for (auto& lane : ed.hits) for (auto& h : lane) h.ppq += shift;
+    for (auto& v : ed.spans) for (auto& x : v) { x.first += shift; x.second += shift; }
     if (ed.markFrom >= 0.0) ed.markFrom = std::max (0.0, ed.markFrom + shift);
     if (ed.markTo >= 0.0) { ed.markTo += shift; if (ed.markTo >= len - 1.0e-9 || ed.markTo <= 0.0) ed.markTo = -1.0; }
     ed.madeLen = len;
+}
+
+inline constexpr double spanPad = 0.0625;   // a 1/64 note either side of a hit you touched
+
+inline void markSpan (Edits& ed, int slot, double a, double b)
+{
+    if (slot < 0 || slot >= numSlots) return;
+    auto& v = ed.spans[(size_t) slot];
+    if (b < a) std::swap (a, b);
+    v.push_back ({ a, b });
+    std::sort (v.begin(), v.end());
+    std::vector<std::pair<double, double>> m;
+    for (auto& x : v)
+        if (! m.empty() && x.first <= m.back().second + 1.0e-9) m.back().second = std::max (m.back().second, x.second);
+        else m.push_back (x);
+    v.swap (m);
+}
+
+inline bool inSpans (const std::vector<std::pair<double, double>>& v, double t)
+{
+    for (auto& x : v) if (t >= x.first - 1.0e-9 && t < x.second - 1.0e-9) return true;
+    return false;
 }
 
 inline void materialise (Edits& ed, const Plan& gen, int slot)
@@ -263,6 +291,7 @@ inline bool addHit (Edits& ed, const Plan& gen, int slot, double t)
     for (auto& h : lane) if (h.ppq > t + keyTol) { next = h.ppq; break; }
     lane.push_back (newHit (lane, slot, t, next - t, gen.s, gen.len));
     sortLane (lane);
+    markSpan (ed, slot, t - spanPad, t + spanPad);
     return true;
 }
 
@@ -276,7 +305,7 @@ inline bool deleteHits (Edits& ed, const Plan& gen, const std::vector<HitKey>& k
         materialise (ed, gen, k.slot);
         auto& lane = ed.hits[(size_t) k.slot];
         const int i = findHit (lane, k.ppq);
-        if (i >= 0) { lane.erase (lane.begin() + i); any = true; }
+        if (i >= 0) { lane.erase (lane.begin() + i); any = true; markSpan (ed, k.slot, k.ppq - spanPad, k.ppq + spanPad); }
     }
     return any;
 }
@@ -306,7 +335,14 @@ inline bool moveHits (Edits& ed, const Plan& gen, std::vector<HitKey>& keys, dou
         if (idx.empty()) continue;
         auto& lane = ed.hits[(size_t) slot];
         std::vector<char> isMoving (lane.size(), 0);
-        for (int i : idx) { isMoving[(size_t) i] = 1; lane[(size_t) i].ppq += dt; }
+        for (int i : idx)
+        {
+            isMoving[(size_t) i] = 1;
+            const double t0 = lane[(size_t) i].ppq;
+            markSpan (ed, slot, t0 - spanPad, t0 + spanPad);
+            markSpan (ed, slot, t0 + dt - spanPad, t0 + dt + spanPad);
+            lane[(size_t) i].ppq += dt;
+        }
         std::vector<EditHit> kept;
         kept.reserve (lane.size());
         for (size_t i = 0; i < lane.size(); ++i)
@@ -341,7 +377,29 @@ inline bool changeLevel (Edits& ed, const Plan& gen, const std::vector<HitKey>& 
         const int i = findHit (lane, k.ppq);
         if (i < 0) continue;
         lane[(size_t) i].gain = std::clamp (lane[(size_t) i].gain * g, minEditGain, 1.0f);
+        markSpan (ed, k.slot, k.ppq - spanPad, k.ppq + spanPad);
         any = true;
+    }
+    return any;
+}
+
+// 1.5 per-hit TUNE: semitones on top of the PITCH rise (kept within -24..+24). The reference presets' pitch curves
+// (a sag, a dive and swoop) are made of this.
+inline bool changeTune (Edits& ed, const Plan& gen, const std::vector<HitKey>& keys, float dSemis, bool reset = false)
+{
+    normalise (ed, gen.len);
+    bool any = false;
+    for (auto& k : keys)
+    {
+        if (k.slot < 0 || k.slot >= numSlots) continue;
+        materialise (ed, gen, k.slot);
+        auto& lane = ed.hits[(size_t) k.slot];
+        const int i = findHit (lane, k.ppq);
+        if (i < 0) continue;
+        auto& h = lane[(size_t) i];
+        const float before = h.semisOff;
+        h.semisOff = reset ? 0.0f : std::clamp (h.semisOff + dSemis, -24.0f, 24.0f);
+        if (h.semisOff != before) { any = true; markSpan (ed, k.slot, k.ppq - spanPad, k.ppq + spanPad); }
     }
     return any;
 }
@@ -381,6 +439,7 @@ inline int setRate (Edits& ed, const Plan& gen, unsigned slotMask, double from, 
         made += (int) add.size();
         lane.insert (lane.end(), add.begin(), add.end());
         sortLane (lane);
+        markSpan (ed, slot, from, to);
     }
     return made;
 }
@@ -403,6 +462,25 @@ inline bool resetLane (Edits& ed, int slot)
     if (slot < 0 || slot >= numSlots || ! ed.edited[(size_t) slot]) return false;
     ed.edited[(size_t) slot] = false;
     ed.hits[(size_t) slot].clear();
+    ed.spans[(size_t) slot].clear();
+    return true;
+}
+
+// 1.5: re-make an edited lane from a new generated roll (RANDOM / NEW ROLL / a preset), keeping what you edited.
+// Inside your stretches the lane keeps its hits; outside them it takes the new roll's. Nothing of yours in it: the
+// lane goes back to following the dials (un-edited).
+inline bool regenLane (Edits& ed, const Plan& newGen, int slot)
+{
+    if (slot < 0 || slot >= numSlots || ! ed.edited[(size_t) slot]) return false;
+    normalise (ed, newGen.len);
+    const auto& sp = ed.spans[(size_t) slot];
+    if (sp.empty()) return resetLane (ed, slot);
+    std::vector<EditHit> gen, out;
+    laneHits (newGen, nullptr, slot, gen);
+    for (auto& h : ed.hits[(size_t) slot]) if (inSpans (sp, h.ppq)) out.push_back (h);
+    for (auto& h : gen) if (! inSpans (sp, h.ppq)) out.push_back (h);
+    sortLane (out);
+    ed.hits[(size_t) slot].swap (out);
     return true;
 }
 } // namespace roll

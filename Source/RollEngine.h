@@ -73,6 +73,7 @@ struct EngineSettings
     int trigger = atBar;
     int dropBar = 33;                      // 1-based bar of the drop
     std::array<float, numSlots> slotGain { 1, 1, 1, 1, 1 };
+    bool riserAudible = true;              // 1.5: the RISER lane's MUTE / SOLO
     float output = 1.0f;
 };
 
@@ -167,6 +168,7 @@ private:
     std::array<float, numSlots> cutSm {}, muteG {};
     std::array<bool, numSlots> chainOn {};
     bool xsOn = false, freshMute = true;
+    float riserMuteG = 1.0f;                   // 1.5 RISER MUTE / SOLO (10 ms ramp)
     juce::Reverb reverb;
     SVF hp[2], sendHp[2], riserBp[2], lp[2];   // lp: 1.2 LOW-PASS OPEN
     juce::Random noise { 99 };

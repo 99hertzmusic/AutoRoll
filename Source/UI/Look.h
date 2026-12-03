@@ -108,15 +108,26 @@ inline void drawScrew (juce::Graphics& g, juce::Point<float> c, float angle)
     g.fillPath (slot, juce::AffineTransform::rotation (angle).translated (c));
 }
 
-inline void padlock (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c)
+inline void padlock (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c, bool open = false)
 {
     auto body = r.removeFromBottom (r.getHeight() * 0.58f);
-    juce::Path shackle;
-    shackle.addCentredArc (body.getCentreX(), body.getY(), body.getWidth() * 0.3f, r.getHeight() * 0.85f, 0,
+    juce::Path shackle;   // open = the shackle lifted and swung right (as AutoDrums' lane lock)
+    shackle.addCentredArc (body.getCentreX() + (open ? body.getWidth() * 0.32f : 0.0f), body.getY() - (open ? 2.5f : 0.0f),
+                           body.getWidth() * 0.3f, r.getHeight() * 0.85f, 0,
                            -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
     g.setColour (c);
     g.strokePath (shackle, juce::PathStrokeType (1.4f));
     g.fillRoundedRectangle (body, 1.5f);
+}
+
+// 1.5: AutoDrums' dice (a rounded square with three pips): RANDOM for one part / one control
+inline void dice (juce::Graphics& g, juce::Rectangle<float> d, juce::Colour c, float stroke = 1.0f)
+{
+    g.setColour (c);
+    g.drawRoundedRectangle (d, juce::jmax (1.5f, d.getWidth() * 0.18f), stroke);
+    const float pr = juce::jmax (1.0f, d.getWidth() * 0.11f);
+    for (auto pt : { juce::Point<float> (0.28f, 0.28f), { 0.72f, 0.72f }, { 0.5f, 0.5f } })
+        g.fillEllipse (d.getX() + d.getWidth() * pt.x - pr, d.getY() + d.getHeight() * pt.y - pr, 2.0f * pr, 2.0f * pr);
 }
 
 

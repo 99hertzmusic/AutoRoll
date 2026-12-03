@@ -91,8 +91,15 @@ public:
     bool inView (float x) { layout(); return x >= xAt (from) && x <= lanesR.getRight(); }
     static juce::String lengthText (double beats, double beatsPerBar);
     // 1.4: each lane's label (click = select that sound) with its M / S keys
-    juce::Rectangle<float> muteRect (int slot) const { auto r = laneR[(size_t) slot]; return { r.getX() + 52.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f }; }
+    // 1.5: + the lane's padlock and dice (its RANDOM part), and the RISER lane (lane = AutoRollAudioProcessor::riserLane)
+    juce::Rectangle<float> laneRect (int lane) const { return lane == AutoRollAudioProcessor::riserLane ? riserR : laneR[(size_t) juce::jlimit (0, roll::numSlots - 1, lane)]; }
+    juce::Rectangle<float> lockRect (int lane) const { auto r = laneRect (lane); return { r.getX(), r.getCentreY() - 6.5f, 10.0f, 13.0f }; }
+    juce::Rectangle<float> diceRect (int lane) const { auto r = laneRect (lane); return { r.getX() + 64.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f }; }
+    juce::Rectangle<float> muteRect (int slot) const { auto r = laneRect (slot); return { r.getX() + 80.0f, r.getCentreY() - 6.0f, 12.0f, 12.0f }; }
     juce::Rectangle<float> soloRect (int slot) const { return muteRect (slot).translated (14.0f, 0.0f); }
+    static int lanePart (int lane);                    // the RANDOM part a lane's dice / padlock is
+    void pulseLanes (unsigned laneMask);               // 1.5: what a RANDOM press changed glows and fades
+    juce::Rectangle<float> barFillsPill() { layout(); return fillsR; }
 
     // selection (public for the snapshots / tests)
     std::vector<roll::HitKey> selected;
@@ -106,7 +113,8 @@ public:
     static juce::String rateName (int div);
 
 private:
-    enum Zone { none, lane, hit, ruler, markerStart, markerEnd, pillGrid, pillUndo, pillRedo, pillReset, pillRate, pillZoomIn, pillZoomOut, pillFit, laneLabel, laneMute, laneSolo };
+    enum Zone { none, lane, hit, ruler, markerStart, markerEnd, pillGrid, pillUndo, pillRedo, pillReset, pillRate, pillZoomIn, pillZoomOut, pillFit, laneLabel, laneMute, laneSolo,
+                laneLock, laneDice, pillFills };
     struct Hit { Zone zone = none; int slot = -1; double ppq = 0.0; int index = -1; };
     Hit hitTest (juce::Point<float>) const;
     void layout();                                   // geometry from the current plan
@@ -118,7 +126,8 @@ private:
     void clampView();
     double fullSpan() const { return len + 0.5 * bpb; }
     static constexpr float tabW = 38.0f;             // the START / END tabs
-    static constexpr float gutterW = 84.0f;          // lane names + M / S
+    static constexpr float gutterW = 112.0f;         // lane padlock, name, dice, M / S
+    void showBarFillsMenu();
     double snap (double ppq, double grid) const { return std::round (ppq / grid) * grid; }
     double gridQ() const;                            // the grid in quarter notes
     bool isSelected (int slot, double ppq) const;
@@ -131,7 +140,9 @@ private:
 
     AutoRollAudioProcessorEditor& ed;
     // geometry (from layout())
-    juce::Rectangle<float> inner, headR, toolsR, rulerR, lanesR, gridR, undoR, redoR, resetR, fitR, zoomInR, zoomOutR;
+    juce::Rectangle<float> inner, headR, toolsR, rulerR, lanesR, gridR, undoR, redoR, resetR, fitR, zoomInR, zoomOutR, riserR, fillsR;
+    double pulseAt = 0.0; unsigned pulseMask = 0;
+    juce::String fillsText;
     std::array<juce::Rectangle<float>, numRates> rateR;
     std::array<juce::Rectangle<float>, roll::numSlots> laneR;
     double from = 0.0, to = 32.0, len = 32.0, bpb = 4.0;
@@ -172,15 +183,91 @@ private:
 };
 
 // A dial that opens the upgrade panel instead of turning while it's locked.
+// 1.5: OPTION-click it (or click the dice that shows while you hover it) for a random value within the style's real
+// range for that control (onRandom; the upgrade).
 class LockSlider : public juce::Slider
 {
 public:
     std::function<bool()> isLocked;
     std::function<void()> onLockedClick;
-    void mouseDown (const juce::MouseEvent& e) override { if (isLocked && isLocked()) { if (onLockedClick) onLockedClick(); return; } juce::Slider::mouseDown (e); }
-    void mouseDrag (const juce::MouseEvent& e) override { if (isLocked && isLocked()) return; juce::Slider::mouseDrag (e); }
-    void mouseUp (const juce::MouseEvent& e) override { if (isLocked && isLocked()) return; juce::Slider::mouseUp (e); }
+    std::function<void()> onRandom;
+    std::function<bool()> randomLocked;   // the upgrade
+    juce::Rectangle<float> diceRect() const { return { (float) getWidth() - 14.0f, 1.0f, 12.0f, 12.0f }; }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        diceClick = false;
+        if (onRandom && (e.mods.isAltDown() || diceRect().expanded (2.0f).contains (e.position)))
+        {
+            diceClick = true;
+            if ((isLocked && isLocked()) || (randomLocked && randomLocked())) { if (onLockedClick) onLockedClick(); return; }
+            onRandom();
+            return;
+        }
+        if (isLocked && isLocked()) { if (onLockedClick) onLockedClick(); return; }
+        juce::Slider::mouseDown (e);
+    }
+    void mouseDrag (const juce::MouseEvent& e) override { if (diceClick || (isLocked && isLocked())) return; juce::Slider::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override { if (diceClick) { diceClick = false; return; } if (isLocked && isLocked()) return; juce::Slider::mouseUp (e); }
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override { if (isLocked && isLocked()) return; juce::Slider::mouseWheelMove (e, w); }
+    void mouseEnter (const juce::MouseEvent& e) override { juce::Slider::mouseEnter (e); repaint(); }
+    void mouseExit (const juce::MouseEvent& e) override { juce::Slider::mouseExit (e); repaint(); }
+    void paint (juce::Graphics& g) override;
+    bool showDice = false;   // snapshots: draw the hover dice
+private:
+    bool diceClick = false;
+};
+
+// 1.5: a small key with an icon: the dice (RANDOM) or the padlock (LOCK). Same look as the RANDOM row and the lanes.
+class IconKey : public juce::Button
+{
+public:
+    enum Icon { diceIcon = 0, lockIcon };
+    explicit IconKey (Icon i) : juce::Button ({}), icon (i) {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    bool on = false, lockedUpgrade = false;
+private:
+    Icon icon;
+};
+
+// 1.5 RANDOM row: one chip per part (ROLL, BAR FILLS, END FILL, CLAP, PERC, KICK, CRASH, RISER, RISE, SWING, SOUNDS),
+// all the same: the padlock (LOCK: RANDOM and NEW ROLL leave that part alone), its name and the dice (a new roll of
+// that part; SHIFT = a gentler variation). The lanes in the note editor carry the same padlock + dice for their part.
+class RandomBar : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit RandomBar (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    juce::Rectangle<float> chipRect (int part) const;
+    juce::Rectangle<float> lockRect (int part) const { auto c = chipRect (part); return { c.getX() + 5.0f, c.getCentreY() - 7.0f, 11.0f, 14.0f }; }
+    juce::Rectangle<float> diceRect (int part) const { auto c = chipRect (part); return { c.getRight() - 18.0f, c.getCentreY() - 6.5f, 13.0f, 13.0f }; }
+    void pulse (int part);           // the chip glows and fades after a press
+    bool animating() const;
+private:
+    AutoRollAudioProcessorEditor& ed;
+    int hover = -1;
+    std::array<double, roll::rnd::numParts> pulseAt {};
+};
+
+// 1.5 PRESETS: every preset on one screen, in columns by genre group + SAM'S REFERENCES, each with its line.
+class PresetBrowser : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit PresetBrowser (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover = -2; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    std::function<void (int preset)> onPick;
+    std::function<void()> onClose;
+    juce::Rectangle<float> itemRect (int preset) const;
+    juce::Rectangle<float> closeRect() const { return { (float) getWidth() - 106.0f, 10.0f, 90.0f, 22.0f }; }
+    int itemAt (juce::Point<float>) const;
+private:
+    AutoRollAudioProcessorEditor& ed;
+    int hover = -2;
 };
 
 // A key you can click (saves to ~/Music/99Hertz/AutoRoll and shows it) or drag straight into the DAW.
@@ -213,7 +300,8 @@ public:
     bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("adfile:"); }
     void itemDropped (const SourceDetails& d) override { filesDropped ({ d.description.toString().fromFirstOccurrenceOf ("adfile:", false, false) }, 0, 0); }
     void refresh();
-    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" }, muteKey { "M" }, soloKey { "S" };   // 1.4: M / S   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
+    juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" }, muteKey { "M" }, soloKey { "S" };   // 1.4: M / S
+    IconKey soundDice { IconKey::diceIcon }, soundLock { IconKey::lockIcon };   // 1.5: this slot's sound RANDOM (SHIFT = SIMILAR) + its lock   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
     LockSlider level;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt;
     const int slot;
@@ -249,6 +337,16 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
     void openPro (const juce::String& reason) { proPanel.show (reason); }
+    // 1.5
+    void doRandom (int part, bool gentle);
+    void doNewRoll (bool gentle);
+    void togglePartLock (int part);
+    void pickPreset (int preset);
+    void showPresets (bool show);
+    bool presetsOpen() const { return presetBrowser.isVisible(); }
+    RandomBar& randomRow() { return randomBar; }
+    void showKnobDice (bool on) { for (auto* k : { &pitchKnob, &filterKnob }) { k->showDice = on; k->repaint(); } }   // snapshots
+    void flash (const juce::String& t, bool warn = false) { timeline.flash (t, warn); }
     void openFinder (int slot);
     void showBrowser (bool show);
     bool browserOpen() const { return browser.isVisible(); }
@@ -257,12 +355,15 @@ public:
     bool u() const { return proc.unlocked.load(); }
     AutoRollAudioProcessor& proc;
 
-    static constexpr int W = 1180, H = 846, padX = 40;
+    static constexpr int W = 1180, H = 890, padX = 40;   // 1.5: +44 for the RANDOM row
 
 private:
     void timerCallback() override;
     void renderBackground();
     void configureKnob (LockSlider& s, const char* id, std::function<bool()> locked, const juce::String& why);
+public:
+    void wireKnobRandom (LockSlider& s, const juce::String& paramId);   // 1.5: OPTION-click / hover dice
+private:
     void pickStyle (int style);
     void updateKeys();
 
@@ -270,7 +371,7 @@ private:
     juce::TextButton stylePrev { "<" }, styleNext { ">" }, licenceButton, finderButton { "DRUM FINDER" },
                      atBarKey { "DROP AT BAR" }, midiKey { "MIDI NOTE" }, barMinus { "-" }, barPlus { "+" },
                      stepsKey { "STEPS" }, smoothKey { "SMOOTH" }, auditionKey { "AUDITION" }, tripletKey { "TRIPLETS" },
-                     feelKey { "FEEL" }, filterTypeKey { "FILTER" };
+                     feelKey { "FEEL" }, filterTypeKey { "FILTER" }, presetsKey { "PRESETS" }, newRollKey { "NEW ROLL" };
     std::array<juce::TextButton, 5> lengthKeys { juce::TextButton ("1"), juce::TextButton ("2"), juce::TextButton ("4"),
                                                  juce::TextButton ("8"), juce::TextButton ("16") };
     DragKey audioKey { "AUDIO" }, midiOutKey { "MIDI" };
@@ -284,6 +385,8 @@ private:
     void showSoundControls();
     juce::Rectangle<int> soundArea;
     StyleBrowser browser { *this };
+    PresetBrowser presetBrowser { *this };
+    RandomBar randomBar { *this };
     ProPanel proPanel;
     FinderOverlay finderOverlay;
 public:

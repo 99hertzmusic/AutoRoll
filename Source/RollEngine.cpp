@@ -83,7 +83,7 @@ void RollEngine::reset()
     for (auto* f : { &hp[0], &hp[1], &sendHp[0], &sendHp[1], &riserBp[0], &riserBp[1], &lp[0], &lp[1], &hpX[0], &hpX[1], &lpX[0], &lpX[1] }) f->clear();
     for (auto& a : slotF) for (auto& b : a) for (auto& f : b) f.clear();
     for (int s = 0; s < numSlots; ++s) { cutSm[(size_t) s] = settings.fx[(size_t) s].cutoff; muteG[(size_t) s] = settings.fx[(size_t) s].audible ? 1.0f : 0.0f; chainOn[(size_t) s] = false; }
-    xsOn = false; freshMute = true;
+    xsOn = false; freshMute = true; riserMuteG = settings.riserAudible ? 1.0f : 0.0f;
     hpHz = 20.0f; lpHz = 20000.0f; sendG = 0.0f; riserG = 0.0f; riserF = 350.0f; gateG = 1.0f; outG = settings.output;
     gapCleared = false;
     lastSource = 0; haveExpected = false; anchorValid = false; anchorBase = 0;
@@ -399,6 +399,13 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
         anyXs |= fx.space != 0.0f;
         for (int k = 0; k < 4; ++k) slotBus.clear (s * 4 + k, 0, m);
     }
+    float rm0 = riserMuteG, rm1;
+    {
+        const float target = settings.riserAudible ? 1.0f : 0.0f, step = (float) m / (float) (0.01 * sr);
+        if (freshMute) rm0 = target;
+        rm1 = riserMuteG = target > rm0 ? juce::jmin (target, rm0 + step) : juce::jmax (target, rm0 - step);
+    }
+    const bool riserRamp = ! (rm0 == 1.0f && rm1 == 1.0f);
     freshMute = false;
     float* xl = bus.getWritePointer (6); float* xr = bus.getWritePointer (7);
     float* yl = bus.getWritePointer (8); float* yr = bus.getWritePointer (9);
@@ -522,7 +529,7 @@ void RollEngine::renderPiece (float* L, float* R, int start, int m, double ppq, 
             riserBp[0].tick (noise.nextFloat() * 2.0f - 1.0f, lp, bp, h); rsL = bp;
             riserBp[1].tick (noise.nextFloat() * 2.0f - 1.0f, lp, bp, h); rsR = bp;
         }
-        const float rg = riserG * 0.5f;
+        const float rg = riserRamp ? riserG * 0.5f * (rm0 + (rm1 - rm0) * ((float) i / (float) m)) : riserG * 0.5f;
         L[start + i] = ((rl[i] + sl[i] + rsL * rg) * gateG + dl[i]) * outG;
         R[start + i] = ((rr[i] + srr[i] + rsR * rg) * gateG + dr[i]) * outG;
     }

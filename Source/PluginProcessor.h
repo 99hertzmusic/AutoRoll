@@ -2,6 +2,8 @@
 #include <JuceHeader.h>
 #include "Features.h"
 #include "Styles.h"
+#include "Presets.h"
+#include "Random.h"
 #include "RollEngine.h"
 #include "Licence/Licence.h"
 #include "Finder/DrumLibrary.h"
@@ -67,7 +69,7 @@ public:
     // ── Settings ────────────────────────────────────────────────────────────
     roll::EngineSettings rawSettings() const;                        // what the dials say
     roll::EngineSettings effectiveSettings (bool isUnlocked) const;  // what plays (locked parts off)
-    void applyStyle (int style);                                     // sets every dial the style owns
+    void applyStyle (int style, bool undoable = true);               // sets every dial the style owns (1.5: + resets the 1.5 dials)
     float param (const char* id) const;   // plain value; no allocation (safe on the audio thread)
     void setParam (const char* id, float plainValue);
     const roll::Plan& uiPlan();                                      // the plan as it plays, edits in, markers not trimmed (message thread)
@@ -92,11 +94,38 @@ public:
     static juce::String fxId (int slot, int k);   // k: 0 Pan ... 8 Mute, 9 Solo
     static const char* slotParamPrefix (int slot);
     enum MuteSoloMode { msToggle = 0, msExclusive, msClearAll };
+    // lane: a slot, or riserLane (1.5: the RISER has its own lane with M / S)
+    static constexpr int riserLane = roll::numSlots, numLanes = roll::numSlots + 1;
+    static juce::String msId (int lane, bool solo);
     bool muteSolo (int slot, bool solo, MuteSoloMode mode = msToggle);   // one UNDO step per click
     bool isMuted (int slot) const;
     bool isSoloed (int slot) const;
     bool isAudible (int slot) const;
     void pushParamUndo (const std::vector<int>& paramIndices);           // an UNDO step for these parameters
+    // ── 1.5 PRESETS, RANDOM, NEW ROLL, locks (upgrade; Features.h). Each press is one UNDO step (dials, edits and
+    // sounds), seeded (seed + press count saved with the session), and keeps locks, the crop, MUTE / SOLO and your
+    // edits (RollEdit.h regenLane). Never a kick after the drop, never a 4/4 kick (RollPlan.h), never clipping (a
+    // peak check lowers OUTPUT if the new roll would go over -1 dBFS). ──
+    bool canRandom() const { return ar::gate::random (unlocked.load()); }
+    bool presetAllowed (int i) const;
+    bool loadPreset (int i);
+    int currentPreset() const { return presetIndex; }
+    bool isPartLocked (int part) const;
+    void setPartLocked (int part, bool locked);      // SOUNDS = all 5 sound locks
+    bool isSoundLocked (int slot) const { return (soundLocks >> slot) & 1; }
+    void setSoundLocked (int slot, bool locked);
+    bool randomPart (int part, bool gentle);         // false = locked / not allowed
+    bool newRoll (bool gentle);
+    bool randomSound (int slot, bool similar);       // the small per-slot dice (SHIFT = SIMILAR)
+    bool randomKnob (const juce::String& paramId);   // OPTION-click / the hover dice
+    juce::String describePart (int part) const;      // what it is now, in a few words (the flash after a press)
+    void setRandomSeed (juce::uint64 s) { randSeed = s; randCount = 0; }
+    juce::uint64 randomSeed() const { return randSeed; }
+    juce::uint32 randomCount() const { return randCount; }
+    float slotLoudnessDb (int slot) const;           // RANDOM SOUNDS level matching (RMS of the first 150 ms + level)
+    float peakGuard();                               // renders the roll; lowers OUTPUT if it would clip. Returns the peak
+    static bool freeBarFills (const roll::Settings& s);   // the BAR FILLS the free presets use
+    int lockedPartMask() const { return partLocks; }
     int uiGrid = 16;                                                 // the editor's grid (hits per whole note), not saved
     double uiZoom = 1.0, uiViewStart = 0.0;                          // 1.3.1 the editor's zoom (a view setting, saved with the session)
 
@@ -122,6 +151,7 @@ public:
     std::atomic<bool> audition { false };
     roll::RollEngine& getEngine() { return engine; }
     double hostBpm() const { return lastBpm.load(); }
+    void setUiTempo (double bpm) { lastBpm = bpm; }   // 1.5: tests / review renders (the host sets it while playing)
     double hostBeatsPerBar() const { return lastBpb.load(); }
 
     // ── Drag-out (upgrade): the roll from its first hit to the end of the drop bars ──
@@ -135,7 +165,17 @@ public:
 private:
     void timerCallback() override;
     void setEdits (roll::EditsPtr e);   // publish to the audio thread
-    struct UndoEntry { roll::EditsPtr edits; std::vector<std::pair<int, float>> params; };   // params it covers (a STYLE pick: all; MUTE / SOLO: those)
+    struct UndoEntry { roll::EditsPtr edits; std::vector<std::pair<int, float>> params; bool hasSounds = false; std::array<SlotSource, roll::numSlots> sounds {}; };   // params it covers (a STYLE pick: all; MUTE / SOLO: those); 1.5: + the sounds (RANDOM SOUNDS, presets)
+    UndoEntry captureAll() const;
+    void pushUndo (UndoEntry u);
+    void applyPartDials (int part, bool gentle, roll::rnd::Rng& rng);
+    void randomSounds (unsigned slotMask, bool similar, roll::rnd::Rng& rng);
+    void regenLanes (unsigned slotMask);
+    roll::rnd::Ctx randomCtx() const;
+    bool laneMuted (int lane) const;
+    juce::uint64 randSeed = 1;
+    juce::uint32 randCount = 0;
+    int partLocks = 0, soundLocks = 0, presetIndex = -1;
     UndoEntry captureEdits (bool withParams) const;
     UndoEntry captureParams (const std::vector<int>& which) const;
     UndoEntry captureLike (const UndoEntry& like) const;

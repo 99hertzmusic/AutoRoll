@@ -1,3 +1,4 @@
+#include <map>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
@@ -27,7 +28,8 @@ const std::vector<std::vector<Builtin>>& builtinTable()
 
 const char* const upgradeParamIds[] = { "style", "swing", "pitch", "filter", "space", "width", "riser", "clap", "crash", "kick",
                                         "fill", "fillLength", "clapLevel", "crashLevel", "kickLevel", "fillLevel",
-                                        "triplet", "voice", "kickRoll", "filterMode", "crashBuild", "kickRollBars" };
+                                        "triplet", "voice", "kickRoll", "filterMode", "crashBuild", "kickRollBars",
+                                        "crashLead", "kickFast", "riserLen" };   // 1.5 BAR FILLS: usesUpgradeSettings()
 
 // 1.4 per-sound parameter ids: <prefix><Pan|Filter|Cutoff|FilterBuild|Space|Tune|TuneBuild|Drive|Mute|Solo>
 const char* const fxSuffix[] = { "Pan", "Filter", "Cutoff", "FilterBuild", "Space", "Tune", "TuneBuild", "Drive", "Mute", "Solo" };
@@ -107,6 +109,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
         l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "Mute", 1 }, name + " mute", false));
         l.add (std::make_unique<AudioParameterBool> (ParameterID { px + "Solo", 1 }, name + " solo", false));
     }
+    // 1.5 (appended; defaults = the 1.4 sound): BAR FILLS, the crash lead-in, the kick roll's 1/16 entry, the riser's
+    // length, the RISER lane's MUTE / SOLO
+    choice ("barFills", "Bar fills", { "Off", "Every 4 bars", "Every 2 bars", "Every bar" }, 0);
+    choice ("barFillLen", "Bar fill length", { "1/2 beat", "1 beat", "2 beats" }, 1);
+    choice ("barFillRate", "Bar fill rate", { "1/16", "1/16T", "1/32", "1/8T", "Flams", "Pickup" }, 0);
+    choice ("barFillVoice", "Bar fill sound", { "Roll sound", "Perc", "Clap" }, 0);
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "barFillGrow", 1 }, "Bar fills grow", false));
+    choice ("crashLead", "Crash lead-in", { "Bar before", "Every 2 bars, then every bar", "Only the 1/4s" }, 0);
+    choice ("kickFast", "Kick roll 1/16 from", { "Last 2 beats", "Last beat", "Last bar" }, 0);
+    choice ("riserLen", "Riser length", { "Whole roll", "Last 4 bars", "Last 2 bars", "Last bar" }, 0);
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "riserMute", 1 }, "Riser mute", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "riserSolo", 1 }, "Riser solo", false));
     return l;
 }
 
@@ -130,6 +144,7 @@ AutoRollAudioProcessor::AutoRollAudioProcessor()
     setLicenceInfo (licence.check());
     licenceWatcher = std::make_unique<hz::LicenceWatcher> (licence, licenceInfo, [this] (const hz::LicenceInfo& i) { setLicenceInfo (i); });
     publishSlots();
+    randSeed = (juce::uint64) juce::Random::getSystemRandom().nextInt64();   // a new instance gets its own RANDOM
     startTimer (500);
 }
 
@@ -161,7 +176,31 @@ bool AutoRollAudioProcessor::usesUpgradeSettings() const
         for (int k = 0; k < fxMute; ++k)
             if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (fxId (s, k))))
                 if (std::abs (p->getValue() - p->getDefaultValue()) > 1.0e-4f) return true;
+    {   // 1.5 BAR FILLS beyond what the free presets set
+        auto e = rawSettings();
+        if (e.plan.barFills != 0 && ! freeBarFills (e.plan)) return true;
+    }
     return isEdited();   // 1.3: edited hits / markers
+}
+
+bool AutoRollAudioProcessor::freeBarFills (const Settings& s)
+{
+    // the free presets' BAR FILLS (Presets.h: GROOVE HOLD, FLAM TURNAROUND, TRIPLET TAG)
+    for (auto& pr : presets())
+    {
+        if (! pr.free) continue;
+        Settings t; t.barFills = 0;
+        for (auto& d : pr.dials)
+        {
+            const juce::String id (d.id);
+            const int v = (int) std::lround (d.v);
+            if (id == "barFills") t.barFills = v; else if (id == "barFillLen") t.barFillLen = v; else if (id == "barFillRate") t.barFillRate = v;
+            else if (id == "barFillVoice") t.barFillVoice = v; else if (id == "barFillGrow") t.barFillGrow = v != 0;
+        }
+        if (t.barFills == s.barFills && t.barFillLen == s.barFillLen && t.barFillRate == s.barFillRate && t.barFillVoice == s.barFillVoice
+            && t.barFillGrow == s.barFillGrow) return true;
+    }
+    return false;
 }
 
 void AutoRollAudioProcessor::setParam (const char* id, float plain)
@@ -174,12 +213,14 @@ void AutoRollAudioProcessor::setParam (const char* id, float plain)
     }
 }
 
-void AutoRollAudioProcessor::applyStyle (int i)
+void AutoRollAudioProcessor::applyStyle (int i, bool undoable)
 {
     i = juce::jlimit (0, numStyles - 1, i);
     const auto& s = styles[i];
+    presetIndex = -1;
     // 1.3: a style is a new roll, so it starts without your edits. UNDO brings the old style AND the edits back.
-    if (isEdited())
+    if (isEdited() && ! undoable) setEdits (nullptr);
+    else if (isEdited())
     {
         undoStack.push_back (captureEdits (true));
         if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
@@ -211,6 +252,9 @@ void AutoRollAudioProcessor::applyStyle (int i)
     setParam ("filterMode", (float) s.filterMode);
     setParam ("crashBuild", (float) s.crashBuild);
     setParam ("kickRollBars", (float) kickRollChoice (s.kickRollBars));
+    // 1.5 dials: a style starts without them (presets, RANDOM and NEW ROLL set them)
+    for (auto* id : { "barFills", "barFillRate", "barFillVoice", "barFillGrow", "crashLead", "kickFast", "riserLen" }) setParam (id, 0.0f);
+    setParam ("barFillLen", 1.0f);
     // the style's built-in sounds, but only over a built-in: a sound of your own stays put
     const int snd[] = { s.snareSnd, s.clapSnd, -1, -1, s.fillSnd };
     for (int slot = 0; slot < numSlots; ++slot)
@@ -252,6 +296,14 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     p.filterMode = juce::jlimit (0, 1, ci ("filterMode"));
     p.crashBuild = crashBuildChoices[juce::jlimit (0, 2, ci ("crashBuild"))];
     p.kickRollBars = kickRollChoices[juce::jlimit (0, 2, ci ("kickRollBars"))];
+    p.barFills = juce::jlimit (0, 3, ci ("barFills"));
+    p.barFillLen = juce::jlimit (0, 2, ci ("barFillLen"));
+    p.barFillRate = juce::jlimit (0, (int) numBarFillRates - 1, ci ("barFillRate"));
+    p.barFillVoice = juce::jlimit (0, 2, ci ("barFillVoice"));
+    p.barFillGrow = param ("barFillGrow") > 0.5f;
+    p.crashLead = juce::jlimit (0, 2, ci ("crashLead"));
+    p.kickFast = juce::jlimit (0, 2, ci ("kickFast"));
+    p.riserLen = juce::jlimit (0, 3, ci ("riserLen"));
     p.bpm = lastBpm.load();
     p.beatsPerBar = lastBpb.load();
     const char* lv[] = { "snareLevel", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
@@ -260,6 +312,8 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     // 1.4 per-sound controls + MUTE / SOLO (solo is additive; any solo mutes the rest; mute beats solo)
     bool anySolo = false;
     for (int s = 0; s < numSlots; ++s) anySolo |= fxParams[(size_t) s][fxSolo]->load() > 0.5f;
+    anySolo |= param ("riserSolo") > 0.5f;   // 1.5: the RISER lane
+    e.riserAudible = param ("riserMute") < 0.5f && (! anySolo || param ("riserSolo") > 0.5f);
     for (int s = 0; s < numSlots; ++s)
     {
         const auto& v = fxParams[(size_t) s];
@@ -289,23 +343,37 @@ const char* AutoRollAudioProcessor::slotParamPrefix (int slot)
     return px[juce::jlimit (0, numSlots - 1, slot)];
 }
 
+juce::String AutoRollAudioProcessor::msId (int lane, bool solo)
+{
+    if (lane == riserLane) return solo ? "riserSolo" : "riserMute";
+    return fxId (juce::jlimit (0, numSlots - 1, lane), solo ? fxSolo : fxMute);
+}
+
 bool AutoRollAudioProcessor::muteSolo (int slot, bool solo, MuteSoloMode mode)
 {
-    if (slot < 0 || slot >= numSlots) return false;
+    if (slot < 0 || slot >= numLanes) return false;
     // one UNDO step per click, through the normal parameter path (the host sees it)
     pushParamUndo (muteSoloParamIndices());
-    auto set = [this] (int s, int k, bool on) { setParam (fxId (s, k).toRawUTF8(), on ? 1.0f : 0.0f); };
-    const int k = solo ? fxSolo : fxMute;
-    const bool cur = fxParams[(size_t) slot][(size_t) k]->load() > 0.5f;
-    if (mode == msClearAll) for (int s = 0; s < numSlots; ++s) set (s, k, false);
-    else if (mode == msExclusive) for (int s = 0; s < numSlots; ++s) set (s, k, s == slot ? ! (cur && [&] { for (int o = 0; o < numSlots; ++o) if (o != slot && fxParams[(size_t) o][(size_t) k]->load() > 0.5f) return false; return true; }()) : false);
-    else set (slot, k, ! cur);
+    auto set = [this, solo] (int s, bool on) { setParam (msId (s, solo).toRawUTF8(), on ? 1.0f : 0.0f); };
+    auto on = [this, solo] (int s) { return param (msId (s, solo).toRawUTF8()) > 0.5f; };
+    const bool cur = on (slot);
+    if (mode == msClearAll) for (int s = 0; s < numLanes; ++s) set (s, false);
+    else if (mode == msExclusive)
+    {
+        bool others = false; for (int o = 0; o < numLanes; ++o) others |= o != slot && on (o);
+        for (int s = 0; s < numLanes; ++s) set (s, s == slot ? ! (cur && ! others) : false);
+    }
+    else set (slot, ! cur);
     return true;
 }
 
-bool AutoRollAudioProcessor::isMuted (int slot) const { return fxParams[(size_t) slot][fxMute]->load() > 0.5f; }
-bool AutoRollAudioProcessor::isSoloed (int slot) const { return fxParams[(size_t) slot][fxSolo]->load() > 0.5f; }
-bool AutoRollAudioProcessor::isAudible (int slot) const { return rawSettings().fx[(size_t) slot].audible; }
+bool AutoRollAudioProcessor::isMuted (int slot) const { return param (msId (slot, false).toRawUTF8()) > 0.5f; }
+bool AutoRollAudioProcessor::isSoloed (int slot) const { return param (msId (slot, true).toRawUTF8()) > 0.5f; }
+bool AutoRollAudioProcessor::isAudible (int slot) const
+{
+    const auto e = rawSettings();
+    return slot == riserLane ? e.riserAudible : e.fx[(size_t) juce::jlimit (0, numSlots - 1, slot)].audible;
+}
 
 std::vector<int> AutoRollAudioProcessor::muteSoloParamIndices() const
 {
@@ -328,6 +396,7 @@ EngineSettings AutoRollAudioProcessor::effectiveSettings (bool u) const
         p.clap = false; p.crash = false; p.kick = kickOff; p.fill = fillNone; p.riser = 0.0f;
         p.voice = snare; p.kickRoll = false; p.crashBuild = 0;
     }
+    if (! ar::gate::barFills (u) && p.barFills != 0 && ! freeBarFills (p)) p.barFills = 0;   // 1.5: free plays the free presets' fills
     if (! ar::gate::soundFx (u))   // 1.4: per-sound controls are the upgrade; MUTE / SOLO stay (free)
         for (auto& fx : e.fx) { const bool a = fx.audible; fx = SlotFx(); fx.audible = a; }
     return e;
@@ -405,6 +474,15 @@ void AutoRollAudioProcessor::pushParamUndo (const std::vector<int>& which)
 
 void AutoRollAudioProcessor::restore (const UndoEntry& u)
 {
+    if (u.hasSounds)
+        for (int s = 0; s < numSlots; ++s)
+        {
+            const auto& src = u.sounds[(size_t) s];
+            const auto& now = sources[(size_t) s];
+            if (src.path == now.path && src.builtin == now.builtin) continue;
+            if (src.path.isNotEmpty() && juce::File (src.path).existsAsFile() && loadFile (s, juce::File (src.path))) continue;
+            loadBuiltin (s, juce::jmax (0, src.builtin));
+        }
     auto prms = getParameters();
     for (auto& [i, v] : u.params)
         if (i >= 0 && i < prms.size() && std::abs (prms[i]->getValue() - v) > 1.0e-7f)
@@ -418,7 +496,364 @@ AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureLike (const Und
 {
     std::vector<int> which;
     for (auto& pv : like.params) which.push_back (pv.first);
-    return captureParams (which);
+    auto u = captureParams (which);
+    if (like.hasSounds) { u.hasSounds = true; u.sounds = sources; }
+    return u;
+}
+
+AutoRollAudioProcessor::UndoEntry AutoRollAudioProcessor::captureAll() const
+{
+    auto u = captureEdits (true);
+    u.hasSounds = true; u.sounds = sources;
+    return u;
+}
+
+void AutoRollAudioProcessor::pushUndo (UndoEntry u)
+{
+    undoStack.push_back (std::move (u));
+    if (undoStack.size() > 100) undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+// ── 1.5 PRESETS, RANDOM, NEW ROLL ────────────────────────────────────────────
+namespace
+{
+// which lanes a part's dials make (an edited lane there is re-made around your edits)
+unsigned partLanes (int part)
+{
+    using namespace roll::rnd;
+    const unsigned rollish = (1u << snare) | (1u << clap) | (1u << fill);
+    switch (part)
+    {
+        case pRoll: case pBarFills: case pSwing: case pClap: case pPerc: return rollish | (1u << kick);   // the kick may double the roll
+        case pEndFill: return rollish;
+        case pKick: return 1u << kick;
+        case pCrash: return 1u << crash;
+        default: return 0;
+    }
+}
+const char* const levelIds[] = { "snareLevel", "clapLevel", "crashLevel", "kickLevel", "fillLevel" };
+}
+
+bool AutoRollAudioProcessor::presetAllowed (int i) const
+{
+    return i >= 0 && i < numPresets() && ar::gate::preset (presets()[(size_t) i].free, unlocked.load());
+}
+
+bool AutoRollAudioProcessor::isPartLocked (int part) const
+{
+    if (part == rnd::pSounds) return soundLocks == (1 << numSlots) - 1;
+    return part >= 0 && part < rnd::numParts && ((partLocks >> part) & 1);
+}
+
+void AutoRollAudioProcessor::setPartLocked (int part, bool on)
+{
+    if (part == rnd::pSounds) { soundLocks = on ? (1 << numSlots) - 1 : 0; return; }
+    if (part < 0 || part >= rnd::numParts) return;
+    partLocks = on ? (partLocks | (1 << part)) : (partLocks & ~(1 << part));
+}
+
+void AutoRollAudioProcessor::setSoundLocked (int slot, bool on)
+{
+    if (slot < 0 || slot >= numSlots) return;
+    soundLocks = on ? (soundLocks | (1 << slot)) : (soundLocks & ~(1 << slot));
+}
+
+bool AutoRollAudioProcessor::laneMuted (int lane) const
+{
+    return isMuted (lane) || ! isAudible (lane);
+}
+
+rnd::Ctx AutoRollAudioProcessor::randomCtx() const
+{
+    rnd::Ctx c;
+    c.style = juce::jlimit (0, numStyles - 1, (int) std::lround (param ("style")));
+    c.lengthBars = lengthChoices[juce::jlimit (0, 4, (int) std::lround (param ("length")))];
+    double from = 0.0, to = c.lengthBars * lastBpb.load();
+    markersOn (edits.get(), to, from, to);
+    c.cropBars = (to - from) / juce::jmax (1.0, lastBpb.load());
+    c.get = [this] (const char* id) { return param (id); };
+    return c;
+}
+
+void AutoRollAudioProcessor::applyPartDials (int part, bool gentle, rnd::Rng& rng)
+{
+    if (part == rnd::pSounds)
+    {
+        unsigned mask = 0;
+        for (int s = 0; s < numSlots; ++s) if (! isSoundLocked (s)) mask |= 1u << s;
+        randomSounds (mask, gentle, rng);
+        return;
+    }
+    rnd::Dials d;
+    rnd::generate (part, randomCtx(), rng, gentle, d);
+    for (auto& x : d)
+    {
+        if (x.id == "percSound")   // PERC: the kind of percussion (conga / toms), unless that sound is locked
+        {
+            if (! isSoundLocked (fill) && sources[(size_t) fill].path.isEmpty()) loadBuiltin (fill, (int) x.v);
+            continue;
+        }
+        setParam (x.id.c_str(), x.v);
+    }
+}
+
+void AutoRollAudioProcessor::regenLanes (unsigned mask)
+{
+    if (edits == nullptr || ! edits->anyLane()) return;
+    auto next = std::make_shared<Edits> (*edits);
+    const auto& gen = genPlan();
+    bool any = false;
+    for (int s = 0; s < numSlots; ++s) if ((mask >> s) & 1) any |= regenLane (*next, gen, s);
+    if (any) setEdits (next);
+}
+
+float AutoRollAudioProcessor::peakGuard()
+{
+    const bool u = unlocked.load();
+    const auto& pl = playPlan();
+    const double bpm = lastBpm.load();
+    auto a = renderOffline (sr > 0.0 ? sr : 44100.0, bpm, pl.cropStart() - 0.25, pl.len + 2.0 * pl.s.beatsPerBar, u);
+    const float peak = juce::jmax (a.getMagnitude (0, 0, a.getNumSamples()), a.getMagnitude (1, 0, a.getNumSamples()));
+    const float limit = 0.891f;   // -1 dBFS (room for the riser's noise at another sample rate)
+    if (peak > limit)
+    {
+        const float out = param ("output") + juce::Decibels::gainToDecibels (limit / peak) - 0.1f;
+        setParam ("output", std::floor (out * 10.0f) / 10.0f);
+    }
+    return peak;
+}
+
+bool AutoRollAudioProcessor::randomPart (int part, bool gentle)
+{
+    if (! canRandom() || part < 0 || part >= rnd::numParts || isPartLocked (part)) return false;
+    auto before = captureAll();
+    rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + (juce::uint64) part));
+    applyPartDials (part, gentle, rng);
+    regenLanes (partLanes (part));
+    pushUndo (std::move (before));
+    peakGuard();
+    return true;
+}
+
+bool AutoRollAudioProcessor::newRoll (bool gentle)
+{
+    if (! canRandom()) return false;
+    auto before = captureAll();
+    rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + 63u));
+    unsigned lanes = 0;
+    for (int part = 0; part < rnd::numParts; ++part)
+    {
+        if (isPartLocked (part) && part != rnd::pSounds) { rng.next(); continue; }
+        // a muted lane is left as it is (you muted it to hear the rest)
+        const int lane = part == rnd::pClap ? (int) clap : part == rnd::pPerc ? (int) fill : part == rnd::pKick ? (int) kick
+                       : part == rnd::pCrash ? (int) crash : part == rnd::pRiser ? riserLane : -1;
+        if (lane >= 0 && isMuted (lane)) { rng.next(); continue; }
+        rnd::Rng partRng (rng.next());
+        if (part == rnd::pSounds)
+        {
+            unsigned mask = 0;
+            for (int s = 0; s < numSlots; ++s) if (! isSoundLocked (s) && ! isMuted (s)) mask |= 1u << s;
+            randomSounds (mask, gentle, partRng);
+            continue;
+        }
+        applyPartDials (part, gentle, partRng);
+        lanes |= partLanes (part);
+    }
+    regenLanes (lanes);
+    presetIndex = -1;
+    pushUndo (std::move (before));
+    peakGuard();
+    return true;
+}
+
+bool AutoRollAudioProcessor::randomSound (int slot, bool similarOnly)
+{
+    if (! canRandom() || slot < 0 || slot >= numSlots) return false;
+    auto before = captureAll();
+    rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + 40u + (juce::uint64) slot));
+    randomSounds (1u << slot, similarOnly, rng);
+    pushUndo (std::move (before));
+    peakGuard();
+    return true;
+}
+
+bool AutoRollAudioProcessor::randomKnob (const juce::String& id)
+{
+    if (! canRandom()) return false;
+    auto* prm = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id));
+    if (prm == nullptr) return false;
+    rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + 50u + (juce::uint64) id.hashCode64()));
+    float v = 0.0f;
+    if (! rnd::knob (id.toStdString(), randomCtx(), rng, v, prm->convertFrom0to1 (prm->getDefaultValue()))) return false;
+    auto prms = getParameters();
+    for (int i = 0; i < prms.size(); ++i) if (prms[i] == prm) pushParamUndo ({ i });
+    setParam (id.toRawUTF8(), v);
+    return true;
+}
+
+float AutoRollAudioProcessor::slotLoudnessDb (int slot) const
+{
+    const auto smp = chosen[(size_t) juce::jlimit (0, numSlots - 1, slot)];
+    if (smp == nullptr || smp->data.getNumSamples() < 4) return -100.0f;
+    const int n = juce::jmin (smp->data.getNumSamples(), (int) (smp->rate * 0.15));
+    double sum = 0.0;
+    for (int c = 0; c < 2; ++c) { const float* d = smp->data.getReadPointer (c); for (int i = 0; i < n; ++i) sum += (double) d[i] * d[i]; }
+    return (float) (10.0 * std::log10 (juce::jmax (1.0e-12, sum / (2.0 * n)))) + param (levelIds[slot]);
+}
+
+void AutoRollAudioProcessor::randomSounds (unsigned mask, bool similarOnly, rnd::Rng& rng)
+{
+    // A kit that fits the style: from one DRUM FINDER pack where it can (its folder named like the genre preferred),
+    // else the style's built-ins; SHIFT = SIMILAR to each slot's sound now. Each new sound is level-matched to the one
+    // it replaces (the slot's LEVEL moves by the loudness difference). A file that won't load falls back to a built-in.
+    const int st = juce::jlimit (0, numStyles - 1, (int) std::lround (param ("style")));
+    const auto& R = rnd::styleRanges()[(size_t) st];
+    const bool finder = ar::gate::drumFinder (unlocked.load());
+    std::shared_ptr<const df::Snapshot> snap;
+    if (finder) { library->start(); snap = library->snapshot(); }
+    auto catsOf = [] (int slot) { std::vector<int> c { slotCategory (slot) }; if (slot == fill) c.push_back (df::perc); return c; };
+
+    // the pack: weighted by how well its path names the genre
+    juce::uint32 pack = 0;
+    if (! similarOnly && snap != nullptr && ! snap->entries.empty() && rng.uni() < 0.75)
+    {
+        static const char* const words[][3] = { { "tech house", "techhouse", "minimal" }, { "house", "disco", "deep" }, { "garage", "ukg", "2step" },
+            { "trance", "uplift", "psy" }, { "hard house", "hardhouse", "hard" }, { "speed garage", "garage", "bass" }, { "bassline", "niche", "garage" },
+            { "hard dance", "hardstyle", "hard" }, { "techno", "warehouse", "industrial" }, { "jungle", "dnb", "drum and bass" }, { "breaks", "break", "funk" },
+            { "afro", "latin", "perc" }, { "minimal", "deep", "micro" }, { "big room", "edm", "festival" } };
+        std::map<juce::uint32, double> score;
+        for (int i : snap->byCat[(size_t) slotCategory (snare)])
+        {
+            const auto& e = snap->entries[(size_t) i];
+            const auto path = e.path.toLowerCase();
+            double w = 1.0;
+            for (auto* kw : words[st]) if (path.contains (kw)) w += 3.0;
+            score[e.pack] = juce::jmax (score[e.pack], w);
+        }
+        double sum = 0.0; for (auto& kv : score) sum += kv.second;
+        double u = rng.uni() * sum;
+        for (auto& kv : score) { u -= kv.second; if (u <= 0.0) { pack = kv.first; break; } }
+    }
+
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        if (((mask >> slot) & 1) == 0) continue;
+        const float before = slotLoudnessDb (slot);
+        bool ok = false;
+        if (similarOnly && snap != nullptr && chosen[(size_t) slot] != nullptr && chosen[(size_t) slot]->feat.valid)
+        {
+            const auto cur = chosen[(size_t) slot];
+            const int self = cur->path.isNotEmpty() ? snap->find (cur->path) : -1;
+            const auto near = library->similarTo (*snap, cur->feat, slotCategory (slot), 8, true, self,
+                                                  self >= 0 ? snap->entries[(size_t) self].size : -1, self >= 0 ? snap->entries[(size_t) self].name : juce::String());
+            if (! near.empty())
+            {
+                const auto& e = snap->entries[(size_t) near[(size_t) (rng.uni() * (double) near.size())].first];
+                ok = loadFile (slot, juce::File (e.path));
+            }
+        }
+        if (! ok && ! similarOnly && snap != nullptr)
+        {
+            std::vector<int> inPack, any;
+            for (int cat : catsOf (slot))
+                for (int i : snap->byCat[(size_t) cat]) { any.push_back (i); if (pack != 0 && snap->entries[(size_t) i].pack == pack) inPack.push_back (i); }
+            const std::vector<int>* from = ! inPack.empty() && rng.uni() < 0.85 ? &inPack : (! any.empty() && pack != 0 && rng.uni() < 0.4 ? &any : nullptr);
+            if (from != nullptr)
+            {
+                const auto& e = snap->entries[(size_t) (*from)[(size_t) (rng.uni() * (double) from->size())]];
+                ok = loadFile (slot, juce::File (e.path));   // a missing / broken file: falls through to a built-in
+            }
+        }
+        if (! ok)
+        {
+            rnd::W w = R.snd[slot];
+            const int nb = numBuiltins (slot);
+            float total = 0.0f; for (int i = 0; i < nb; ++i) total += w[(size_t) i];
+            if (total <= 0.0f) for (int i = 0; i < nb; ++i) w[(size_t) i] = 1.0f;
+            int b = rnd::pick (w, nb, rng);
+            if (b == sources[(size_t) slot].builtin && sources[(size_t) slot].path.isEmpty()) b = rnd::pick (w, nb, rng);   // try for a change
+            ok = loadBuiltin (slot, b);
+        }
+        // level-match: the new sound plays as loud as the one it replaced
+        const float after = slotLoudnessDb (slot);
+        if (ok && before > -99.0f && after > -99.0f)
+            setParam (levelIds[slot], juce::jlimit (-24.0f, 6.0f, std::round ((param (levelIds[slot]) + (before - after)) * 10.0f) / 10.0f));
+    }
+}
+
+bool AutoRollAudioProcessor::loadPreset (int i)
+{
+    if (! presetAllowed (i)) return false;
+    const auto& pr = presets()[(size_t) i];
+    auto before = captureAll();
+    applyStyle (pr.style, false);
+    for (auto& d : pr.dials) setParam (d.id, d.v);
+    for (int s = 0; s < numSlots; ++s)
+        if (pr.snd[(size_t) s] >= 0 && ! isSoundLocked (s) && sources[(size_t) s].path.isEmpty()) loadBuiltin (s, pr.snd[(size_t) s]);
+    if (pr.ref != nullptr)
+    {
+        // the reference's hits, as a note-editor layer (each hit's level and its own tune)
+        auto ed = std::make_shared<Edits>();
+        ed->madeLen = lengthChoices[juce::jlimit (0, 4, (int) std::lround (param ("length")))] * lastBpb.load();
+        int k[numSlots] {};
+        bool usesSnare = false;
+        for (int h = 0; h < pr.refCount; ++h)
+        {
+            const auto& r = pr.ref[h];
+            const int slot = juce::jlimit (0, numSlots - 1, r.slot);
+            usesSnare |= slot == snare;
+            EditHit e;
+            e.ppq = r.beat; e.gain = juce::jlimit (minEditGain, 1.0f, dbToGain (r.db)); e.semisOff = r.semis;
+            e.flags = slot == kick ? (uint8_t) (evRoll | evLayer) : (uint8_t) evRoll;
+            e.panFollows = rollish (slot); e.pan = e.panFollows ? ((k[slot] & 1) ? 1.0f : -1.0f) : 0.0f;
+            ++k[slot];
+            ed->hits[(size_t) slot].push_back (e);
+            ed->edited[(size_t) slot] = true;
+        }
+        if (! usesSnare) ed->edited[snare] = true;   // a kick-only reference: no snare roll under it
+        setEdits (ed);
+    }
+    presetIndex = i;
+    pushUndo (std::move (before));
+    peakGuard();
+    return true;
+}
+
+juce::String AutoRollAudioProcessor::describePart (int part) const
+{
+    auto ci = [this] (const char* id) { return (int) std::lround (param (id)); };
+    static const char* const sr[] = { "1/2", "1/4", "1/8", "1/16" };
+    static const char* const er[] = { "1/8", "1/16", "1/32", "1/64" };
+    static const char* const bfr[] = { "1/16", "1/16T", "1/32", "1/8T", "FLAMS", "PICKUPS" };
+    static const char* const bfe[] = { "OFF", "EVERY 4 BARS", "EVERY 2 BARS", "EVERY BAR" };
+    static const char* const bfl[] = { "1/2 BEAT", "1 BEAT", "2 BEATS" };
+    static const char* const rl[] = { "WHOLE ROLL", "LAST 4 BARS", "LAST 2 BARS", "LAST BAR" };
+    juce::String t;
+    switch (part)
+    {
+        case rnd::pRoll: t << sr[juce::jlimit (0, 3, ci ("startRate"))] << " > " << er[juce::jlimit (0, 3, ci ("endRate"))]
+                           << (ci ("curveType") == 1 ? " SMOOTH" : " STEPS") << (ci ("triplet") > 0 ? " TRIPLETS" : "") << " FEEL " << feelNames[juce::jlimit (0, 2, ci ("velShape"))]; break;
+        case rnd::pBarFills: t << bfe[juce::jlimit (0, 3, ci ("barFills"))];
+                             if (ci ("barFills") > 0) t << " " << bfl[juce::jlimit (0, 2, ci ("barFillLen"))] << " " << bfr[juce::jlimit (0, 5, ci ("barFillRate"))] << (param ("barFillGrow") > 0.5f ? " GROWS" : "");
+                             break;
+        case rnd::pEndFill: t << fillNames[juce::jlimit (0, 4, ci ("fill"))]; if (ci ("fill") > 0) t << " " << fillLenNames[juce::jlimit (0, 3, ci ("fillLength"))]; break;
+        case rnd::pClap: t << (ci ("voice") == 1 ? "THE ROLL IS ON THE CLAP" : param ("clap") > 0.5f ? "LAYERED ON THE ROLL" : "OFF"); break;
+        case rnd::pPerc: t << (ci ("voice") == 2 ? "THE ROLL IS ON PERC" : ci ("barFillVoice") == 1 && ci ("barFills") > 0 ? "BAR FILLS ON PERC" : ci ("fill") == fillToms ? "TOM RUN INTO THE DROP" : "OFF")
+                           << "  " << (chosen[fill] != nullptr ? chosen[fill]->name.toUpperCase() : juce::String()); break;
+        case rnd::pKick: t << kickNames[juce::jlimit (0, 4, ci ("kick"))];
+                         if (ci ("kick") >= kickRollEnd) t << " " << kickRollNames[juce::jlimit (0, 2, ci ("kickRollBars"))] << ", 1/16 " << (ci ("kickFast") == 0 ? "LAST 2 BEATS" : ci ("kickFast") == 1 ? "LAST BEAT" : "LAST BAR");
+                         break;
+        case rnd::pCrash: t << (param ("crash") < 0.5f ? juce::String ("OFF") : ci ("crashBuild") == 0 ? juce::String ("ON THE DROP")
+                                : juce::String ("1/4 ") + crashBuildNames[juce::jlimit (0, 2, ci ("crashBuild"))] + (ci ("crashLead") == 1 ? ", EVERY 2 BARS > BAR BEFORE" : "")); break;
+        case rnd::pRiser: t << juce::roundToInt (param ("riser")) << "%, " << rl[juce::jlimit (0, 3, ci ("riserLen"))]; break;
+        case rnd::pRise: t << "PITCH +" << juce::String (param ("pitch"), 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") << "  FILTER " << juce::roundToInt (param ("filter"))
+                           << (param ("filterMode") > 0.5f ? "% LP" : "% HP") << "  SPACE " << juce::roundToInt (param ("space")) << "%"; break;
+        case rnd::pSwing: t << juce::roundToInt (param ("swing")) << "%"; break;
+        case rnd::pSounds: for (int s = 0; s < numSlots; ++s) t << (s ? " / " : "") << (chosen[(size_t) s] != nullptr ? chosen[(size_t) s]->name.toUpperCase() : juce::String ("-")); break;
+        default: break;
+    }
+    return t;
 }
 
 bool AutoRollAudioProcessor::edit (const std::function<bool (Edits&, const Plan&)>& op, bool undoable)
@@ -915,6 +1350,7 @@ void AutoRollAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
         ev.setProperty ("madeLen", edits->madeLen, nullptr);
         ev.setProperty ("markFrom", edits->markFrom, nullptr);
         ev.setProperty ("markTo", edits->markTo, nullptr);
+        ev.setProperty ("v15", 1, nullptr);
         for (int s = 0; s < numSlots; ++s)
         {
             if (! edits->edited[(size_t) s]) continue;
@@ -927,10 +1363,19 @@ void AutoRollAudioProcessor::getStateInformation (juce::MemoryBlock& dest)
             juce::ValueTree lane ("Lane");
             lane.setProperty ("slot", s, nullptr);
             lane.setProperty ("hits", mo.getMemoryBlock().toBase64Encoding(), nullptr);
+            juce::MemoryOutputStream ms;   // 1.5: where you edited (your edits win over RANDOM there)
+            for (auto& x : edits->spans[(size_t) s]) { ms.writeDouble (x.first); ms.writeDouble (x.second); }
+            lane.setProperty ("spans", ms.getMemoryBlock().toBase64Encoding(), nullptr);
             ev.appendChild (lane, nullptr);
         }
         state.appendChild (ev, nullptr);
     }
+    // 1.5: RANDOM's seed + how many presses (the next press is the same after a reload), the locks, the preset shown
+    state.setProperty ("randSeed", juce::String::toHexString ((juce::int64) randSeed), nullptr);
+    state.setProperty ("randCount", (int) randCount, nullptr);
+    state.setProperty ("partLocks", partLocks, nullptr);
+    state.setProperty ("soundLocks", soundLocks, nullptr);
+    state.setProperty ("preset", presetIndex, nullptr);
     state.setProperty ("viewZoom", uiZoom, nullptr);         // 1.3.1: the editor's zoom (view only)
     state.setProperty ("viewStart", uiViewStart, nullptr);
     state.setProperty ("version", JucePlugin_VersionString, nullptr);
@@ -957,6 +1402,11 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
     }
     auto sounds = state.getChildWithName ("Sounds");
     state.removeChild (sounds, nullptr);
+    if (state.hasProperty ("randSeed")) randSeed = (juce::uint64) state.getProperty ("randSeed").toString().getHexValue64();
+    randCount = (juce::uint32) (int) state.getProperty ("randCount", 0);
+    partLocks = (int) state.getProperty ("partLocks", 0);
+    soundLocks = (int) state.getProperty ("soundLocks", 0);
+    presetIndex = juce::jlimit (-1, numPresets() - 1, (int) state.getProperty ("preset", -1));
     uiZoom = juce::jmax (1.0, (double) state.getProperty ("viewZoom", 1.0));
     uiViewStart = juce::jmax (0.0, (double) state.getProperty ("viewStart", 0.0));
     auto editTree = state.getChildWithName ("Edits");
@@ -986,6 +1436,16 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
                     hits.push_back (h);
                 }
                 ed->edited[(size_t) s] = true;
+                if (editTree.hasProperty ("v15"))
+                {
+                    juce::MemoryBlock sb;
+                    if (sb.fromBase64Encoding (lane.getProperty ("spans").toString()))
+                    {
+                        juce::MemoryInputStream si (sb, false);
+                        while (si.getNumBytesRemaining() >= 16) { const double a = si.readDouble(), b = si.readDouble(); ed->spans[(size_t) s].push_back ({ a, b }); }
+                    }
+                }
+                else ed->spans[(size_t) s].push_back ({ -1.0e6, 1.0e6 });   // edited before 1.5: all of it is yours
             }
             loaded = ed;
         }
