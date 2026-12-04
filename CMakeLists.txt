@@ -79,7 +79,7 @@ if(AUTOROLL_BUILD_TEST)
     target_sources(AutoRollTest PRIVATE Test/Main.cpp ${AUTOROLL_SOURCES})
     target_include_directories(AutoRollTest PRIVATE Source)
     target_compile_definitions(AutoRollTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_STANDALONE_APPLICATION=1
-        AUTOROLL_TEST=1 JucePlugin_VersionString="1.5.0" JucePlugin_Name="AutoRoll" JUCE_MODAL_LOOPS_PERMITTED=1
+        AUTOROLL_TEST=1 JucePlugin_VersionString="${PROJECT_VERSION}" JucePlugin_Name="AutoRoll" JUCE_MODAL_LOOPS_PERMITTED=1
         JucePlugin_Build_Standalone=0)
     target_compile_features(AutoRollTest PRIVATE cxx_std_17)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")

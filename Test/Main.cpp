@@ -30,7 +30,7 @@ static std::unique_ptr<APP> makeProc (hz::LicenceInfo::Kind kind, double sr = 48
 {
     auto p = std::make_unique<APP>();
     p->licenceWatcher.reset();   // tests set the licence by hand
-    hz::LicenceInfo li; li.kind = kind; li.email = "sam@example.com";
+    hz::LicenceInfo li; li.kind = kind; li.email = std::getenv ("AR_NO_EMAIL") ? "" : "sam@example.com";   // AR_NO_EMAIL=1: page shots with no email
     p->setLicenceInfo (li);
     p->prepareToPlay (sr, bs);
     return p;
