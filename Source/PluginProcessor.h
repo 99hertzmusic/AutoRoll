@@ -110,6 +110,17 @@ public:
     bool presetAllowed (int i) const;
     bool loadPreset (int i);
     int currentPreset() const { return presetIndex; }
+    // 1.5.1 MY PRESETS (Sam, 3 Dec): the whole roll (dials, sounds, edited hits, markers) saved as a file in
+    // ~/Music/99Hertz/AutoRoll/Presets/<name>.autoroll. Loading one is one UNDO step, like a built-in preset.
+    static juce::File userPresetFolder()   // AUTOROLL_PRESET_DIR: tests never touch the real folder
+    {
+        if (auto* d = std::getenv ("AUTOROLL_PRESET_DIR")) return juce::File (juce::String (d));
+        return exportFolder().getChildFile ("Presets");
+    }
+    static juce::Array<juce::File> userPresets();
+    bool saveUserPreset (const juce::String& name);
+    bool loadUserPreset (const juce::File& file);
+    juce::String currentUserPreset() const { return presetIndex < 0 ? userPresetName : juce::String(); }
     bool isPartLocked (int part) const;
     void setPartLocked (int part, bool locked);      // SOUNDS = all 5 sound locks
     bool isSoundLocked (int slot) const { return (soundLocks >> slot) & 1; }
@@ -123,6 +134,15 @@ public:
     juce::uint64 randomSeed() const { return randSeed; }
     juce::uint32 randomCount() const { return randCount; }
     float slotLoudnessDb (int slot) const;           // RANDOM SOUNDS level matching (RMS of the first 150 ms + level)
+    // 1.5.1 HISTORY: the last rolls (saved on every RANDOM / NEW ROLL / dice / preset, plus the roll before it).
+    // One click on its picture = back to that roll (one UNDO step, so the jump itself can be undone).
+    struct ThumbHit { uint8_t slot; float x, gain; };
+    static constexpr int historyMax = 8;
+    int historySize() const { return (int) history.size(); }
+    const std::vector<ThumbHit>& historyThumb (int i) const { return history[(size_t) i].hits; }
+    bool jumpToHistory (int i);
+    int historyCurrent() const;                       // the picture that matches what you hear now (-1: none)
+    std::atomic<double> lastGuardMs { 0.0 };          // 1.5.1: when peakGuard last ran (the editor skips a repeat)
     float peakGuard();                               // renders the roll; lowers OUTPUT if it would clip. Returns the peak
     static bool freeBarFills (const roll::Settings& s);   // the BAR FILLS the free presets use
     int lockedPartMask() const { return partLocks; }
@@ -176,6 +196,7 @@ private:
     juce::uint64 randSeed = 1;
     juce::uint32 randCount = 0;
     int partLocks = 0, soundLocks = 0, presetIndex = -1;
+    juce::String userPresetName;   // the MY PRESETS file last loaded or saved (shown lit)
     UndoEntry captureEdits (bool withParams) const;
     UndoEntry captureParams (const std::vector<int>& which) const;
     UndoEntry captureLike (const UndoEntry& like) const;
@@ -183,6 +204,12 @@ private:
     std::array<std::array<std::atomic<float>*, 10>, roll::numSlots> fxParams {};
     void restore (const UndoEntry& u);
     std::vector<UndoEntry> undoStack, redoStack;
+    struct HistoryItem { UndoEntry state; std::vector<ThumbHit> hits; };
+    std::vector<HistoryItem> history;
+    std::vector<ThumbHit> thumbNow();
+    bool sameState (const UndoEntry& a, const UndoEntry& b) const;
+    void historyBefore (const UndoEntry& before);   // keeps the roll you had (hand edits included) before a press
+    void historyAfter();
     roll::EditsPtr edits;                           // message thread
     roll::EditsPtr pendingEdits, audioEdits;        // sampleLock / audio thread
     bool editsDirty = false;

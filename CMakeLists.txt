@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 
-project(AutoRoll VERSION 1.5.0)
+project(AutoRoll VERSION 1.5.1)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(AUTOROLL_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into local plug-in folders" OFF)

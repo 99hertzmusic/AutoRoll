@@ -668,6 +668,13 @@ inline void snapshots15 (const juce::File& outDir)
     }, [] (AutoRollAudioProcessorEditor& e) { e.showKnobDice (true); e.doRandom (rnd::pBarFills, false); });
     snap ("ui-31-presets-browser.png", hz::LicenceInfo::pro, [] (APP& p) { p.loadPreset (0); }, [] (AutoRollAudioProcessorEditor& e) { e.showPresets (true); });
     snap ("ui-32-presets-browser-free.png", hz::LicenceInfo::none, nullptr, [] (AutoRollAudioProcessorEditor& e) { e.showPresets (true); });
+    snap ("ui-32b-my-presets.png", hz::LicenceInfo::pro, [] (APP& p)
+    {   // 1.5.1 MY PRESETS with three saved rolls, the last one lit
+        for (auto& f : AutoRollAudioProcessor::userPresets()) f.deleteFile();
+        p.applyStyle (0); p.saveUserPreset ("WAREHOUSE BUILD");
+        p.applyStyle (6); p.saveUserPreset ("BASSLINE INTO DROP 2");
+        p.applyStyle (2); p.saveUserPreset ("LOGIC ROLL 3 DEC");
+    }, [] (AutoRollAudioProcessorEditor& e) { e.showPresets (true); });
     snap ("ui-33-riser-lane-big-room.png", hz::LicenceInfo::pro, [] (APP& p) { p.applyStyle (13); p.setParam ("riser", 90.0f); p.setParam ("riserLen", 1.0f); p.muteSolo (AutoRollAudioProcessor::riserLane, true); });
     snap ("ui-34-preset-groove-hold-bar-fills.png", hz::LicenceInfo::pro, [] (APP& p) { p.loadPreset (0); });
     snap ("ui-35-preset-warehouse-shuffle-flams.png", hz::LicenceInfo::pro, [] (APP& p) { p.loadPreset (8); });

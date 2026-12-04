@@ -78,6 +78,8 @@ public:
     void mouseMagnify (const juce::MouseEvent&, float scale) override;
     bool keyPressed (const juce::KeyPress&) override;
     void flash (const juce::String& text, bool warn = false);
+    // where the mouse is over the lanes, as play time from the roll start (-1 = not over them): the filter scopes follow it when stopped
+    double hoverRel() const;
     void tick();                                          // the editor's timer: eased zoom + auto-scroll while dragging
 
     // 1.3.1 ZOOM (a view setting: kept in the processor + session, not a sound parameter)
@@ -192,6 +194,9 @@ public:
     std::function<void()> onLockedClick;
     std::function<void()> onRandom;
     std::function<bool()> randomLocked;   // the upgrade
+    bool inverted = false;                 // turns the other way: right = lower value (CUTOFF: right = more filter, Sam 3 Dec)
+    double valueToProportionOfLength (double v) override { const double p = juce::Slider::valueToProportionOfLength (v); return inverted ? 1.0 - p : p; }
+    double proportionOfLengthToValue (double p) override { return juce::Slider::proportionOfLengthToValue (inverted ? 1.0 - p : p); }
     juce::Rectangle<float> diceRect() const { return { (float) getWidth() - 14.0f, 1.0f, 12.0f, 12.0f }; }
     void mouseDown (const juce::MouseEvent& e) override
     {
@@ -217,11 +222,42 @@ private:
     bool diceClick = false;
 };
 
+// 1.5.1 FILTER SCOPE (Serum-style): the filter's curve, filled. With BUILD it moves: live while the roll plays,
+// else it sweeps start -> drop on a slow loop so you SEE what it will do. A faint ghost = where it ends at the drop.
+class FilterScope : public juce::Component
+{
+public:
+    struct Info
+    {
+        int type = 0;                         // 0 off, 1 low-pass, 2 high-pass
+        int stages = 2;                       // 2 = 24 dB/oct
+        bool moves = false;                   // BUILD (or the RISE filter)
+        std::function<float (double x)> hzAt; // x 0..1 across the roll (1 = the drop)
+        double liveX = -1.0;                  // the playhead's x (-1: not playing)
+        juce::Colour colour;
+        juce::String title;
+    };
+    std::function<Info()> query;
+    void paint (juce::Graphics&) override;
+    bool animating() const;
+};
+
+// 1.5.1 ROLL SPEED: the real roll's speed across the build (from the plan), with each hit's level under it,
+// so START / END / CURVE / STEPS / TRIPLETS / VELOCITY all show what they do.
+class RateScope : public juce::Component
+{
+public:
+    explicit RateScope (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    void paint (juce::Graphics&) override;
+private:
+    AutoRollAudioProcessorEditor& ed;
+};
+
 // 1.5: a small key with an icon: the dice (RANDOM) or the padlock (LOCK). Same look as the RANDOM row and the lanes.
 class IconKey : public juce::Button
 {
 public:
-    enum Icon { diceIcon = 0, lockIcon };
+    enum Icon { diceIcon = 0, lockIcon, powerIcon, leftIcon, rightIcon };
     explicit IconKey (Icon i) : juce::Button ({}), icon (i) {}
     void paintButton (juce::Graphics&, bool over, bool down) override;
     bool on = false, lockedUpgrade = false;
@@ -235,7 +271,7 @@ private:
 class RandomBar : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    explicit RandomBar (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    RandomBar (AutoRollAudioProcessorEditor& e, std::vector<int> partsShown) : ed (e), parts (std::move (partsShown)) {}   // 1.5.1: small chips on a section header
     void paint (juce::Graphics&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
@@ -245,18 +281,37 @@ public:
     juce::Rectangle<float> diceRect (int part) const { auto c = chipRect (part); return { c.getRight() - 18.0f, c.getCentreY() - 6.5f, 13.0f, 13.0f }; }
     void pulse (int part);           // the chip glows and fades after a press
     bool animating() const;
+    int preferredWidth() const { return (int) parts.size() * 100 - 6; }
+private:
+    AutoRollAudioProcessorEditor& ed;
+    std::vector<int> parts;
+    int hover = -1;
+    std::array<double, roll::rnd::numParts> pulseAt {};
+};
+
+// 1.5.1 HISTORY: a small picture of each of your last rolls (oldest left). Click one = back to it (CMD+Z undoes the jump).
+class HistoryStrip : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit HistoryStrip (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    juce::Rectangle<float> cellRect (int i) const;
 private:
     AutoRollAudioProcessorEditor& ed;
     int hover = -1;
-    std::array<double, roll::rnd::numParts> pulseAt {};
 };
 
 // 1.5 PRESETS: every preset on one screen, in columns by genre group + SAM'S REFERENCES, each with its line.
 class PresetBrowser : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    explicit PresetBrowser (AutoRollAudioProcessorEditor& e) : ed (e) {}
+    explicit PresetBrowser (AutoRollAudioProcessorEditor& e);
     void paint (juce::Graphics&) override;
+    void resized() override;
+    void refreshMine();                                   // 1.5.1 MY PRESETS: re-read the folder
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override { hover = -2; repaint(); }
     void mouseDown (const juce::MouseEvent&) override;
@@ -265,9 +320,21 @@ public:
     juce::Rectangle<float> itemRect (int preset) const;
     juce::Rectangle<float> closeRect() const { return { (float) getWidth() - 106.0f, 10.0f, 90.0f, 22.0f }; }
     int itemAt (juce::Point<float>) const;
+    // 1.5.1 MY PRESETS, under the middle columns: name box + SAVE, then your presets (each with a ×)
+    juce::Rectangle<float> mineArea() const;
+    juce::Rectangle<float> mineRect (int k) const;        // k = slot on this page
+    juce::Rectangle<float> mineDelRect (int k) const { auto r = mineRect (k); return r.removeFromRight (28.0f).reduced (3.0f, 5.0f); }
+    juce::Rectangle<float> pageRect (int dir) const;      // -1 = earlier page, +1 = next
 private:
     AutoRollAudioProcessorEditor& ed;
     int hover = -2;
+    juce::TextEditor nameBox;
+    juce::TextButton saveKey { "SAVE" };
+    juce::Array<juce::File> mine;
+    int page = 0;
+    static constexpr int perPage = 12;
+    int pages() const { return juce::jmax (1, (mine.size() + perPage - 1) / perPage); }
+    void saveMine();
 };
 
 // A key you can click (saves to ~/Music/99Hertz/AutoRoll and shows it) or drag straight into the DAW.
@@ -301,11 +368,14 @@ public:
     void itemDropped (const SourceDetails& d) override { filesDropped ({ d.description.toString().fromFirstOccurrenceOf ("adfile:", false, false) }, 0, 0); }
     void refresh();
     juce::TextButton key, modeKey, prevKey { "<" }, nextKey { ">" }, similarKey { "SIMILAR" }, muteKey { "M" }, soloKey { "S" };   // 1.4: M / S
-    IconKey soundDice { IconKey::diceIcon }, soundLock { IconKey::lockIcon };   // 1.5: this slot's sound RANDOM (SHIFT = SIMILAR) + its lock   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
+    IconKey soundDice { IconKey::diceIcon }, soundLock { IconKey::lockIcon };
+    IconKey powerKey { IconKey::powerIcon };   // 1.5.1: ON / OFF, its own button (the rest of the box = pick this sound)
+    int lastKick = 3, lastFill = 1;            // what POWER brings back (kickRollEnd, fillFlam)   // 1.5: this slot's sound RANDOM (SHIFT = SIMILAR) + its lock   // modeKey: snare = VOICE, crash = 1/4 CRASHES, kick = ROLL length, fill = length
     LockSlider level;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt;
     const int slot;
-    juce::Rectangle<float> screenRect() const { return { 6.0f, 52.0f, (float) getWidth() - 12.0f, 50.0f }; }
+    juce::Rectangle<float> screenRect() const { return { 6.0f, 46.0f, (float) getWidth() - 12.0f, 56.0f }; }
+    juce::Rectangle<int> nameR;
 private:
     AutoRollAudioProcessorEditor& ed;
     bool hot = false;
@@ -317,13 +387,14 @@ struct SoundControls
 {
     juce::TextButton filterKey, filterBuildKey { "BUILD" }, tuneBuildKey { "BUILD" };
     LockSlider cutoff, pan, space, tune, drive;
+    LockSlider level;   // 1.5.1: the sound's level lives here now (declared before atts: they are destroyed first)
     std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>> atts;
     std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>> batts;
     LockSlider* knobs[5] { &cutoff, &pan, &space, &tune, &drive };
 };
 
 class AutoRollAudioProcessorEditor final : public juce::AudioProcessorEditor, public juce::DragAndDropContainer, public juce::TooltipClient,
-                                           private juce::Timer
+                                           private juce::Timer, private juce::AudioProcessorValueTreeState::Listener
 {
 public:
     explicit AutoRollAudioProcessorEditor (AutoRollAudioProcessor&);
@@ -344,7 +415,9 @@ public:
     void pickPreset (int preset);
     void showPresets (bool show);
     bool presetsOpen() const { return presetBrowser.isVisible(); }
-    RandomBar& randomRow() { return randomBar; }
+    RandomBar& randomRow() { return rollChips; }
+    void pulsePart (int part) { for (auto* b : { &rollChips, &riseChips, &soundChips }) b->pulse (part); }
+    void jumpHistory (int i);
     void showKnobDice (bool on) { for (auto* k : { &pitchKnob, &filterKnob }) { k->showDice = on; k->repaint(); } }   // snapshots
     void flash (const juce::String& t, bool warn = false) { timeline.flash (t, warn); }
     void openFinder (int slot);
@@ -355,10 +428,15 @@ public:
     bool u() const { return proc.unlocked.load(); }
     AutoRollAudioProcessor& proc;
 
-    static constexpr int W = 1180, H = 890, padX = 40;   // 1.5: +44 for the RANDOM row
+    static constexpr int W = 1180, H = 890, padX = 40;   // 1.5: +44 for the RANDOM row (1.5.1: now the HISTORY strip)
 
 private:
     void timerCallback() override;
+    // 1.5.1 AUTO TURN-DOWN (Sam, 3 Dec): changing STYLE or switching on KICK / CLAP / CRASH / PERC (or their length)
+    // lowers OUTPUT just enough to stay under -1 dBFS, like NEW ROLL and presets do. Only down, 0.3 s after the last click.
+    void parameterChanged (const juce::String& id, float) override;
+    static constexpr const char* guardIds[] = { "style", "kick", "clap", "crash", "fill", "kickRollBars", "crashBuild", "fillLength" };
+    std::atomic<double> guardDue { 0.0 };
     void renderBackground();
     void configureKnob (LockSlider& s, const char* id, std::function<bool()> locked, const juce::String& why);
 public:
@@ -386,7 +464,13 @@ private:
     juce::Rectangle<int> soundArea;
     StyleBrowser browser { *this };
     PresetBrowser presetBrowser { *this };
-    RandomBar randomBar { *this };
+    RandomBar rollChips { *this, { roll::rnd::pBarFills, roll::rnd::pEndFill, roll::rnd::pSwing } },
+              riseChips { *this, { roll::rnd::pRise } }, soundChips { *this, { roll::rnd::pSounds } };   // 1.5.1: on the section headers
+    HistoryStrip historyStrip { *this };
+    FilterScope soundScope, riseScope;   // 1.5.1
+    RateScope rateScope { *this };
+    IconKey inspPrev { IconKey::leftIcon }, inspNext { IconKey::rightIcon };   // 1.5.1: big arrows: the previous / next sample
+    juce::TextButton inspSimilar { "SIMILAR" };   // 1.5.1: for the selected sound
     ProPanel proPanel;
     FinderOverlay finderOverlay;
 public:

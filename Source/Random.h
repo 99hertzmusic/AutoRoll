@@ -530,7 +530,7 @@ inline bool knob (const std::string& id, const Ctx& c, Rng& r, float& v, float d
     if (id == "output")   { const float o[2] { -6.0f, -2.0f }; v = rangeF (o, r, false, 0, 0.1f); return true; }
     auto ends = [&id] (const char* s) { const std::string t (s); return id.size() >= t.size() && id.compare (id.size() - t.size(), t.size(), t) == 0; };
     if (ends ("Level"))  { const float o[2] { defaultValue - 3.0f, defaultValue + 2.0f }; v = rangeF (o, r, false, 0, 0.1f); return true; }
-    if (ends ("Pan"))    { const float o[2] { -35.0f, 35.0f }; v = rangeF (o, r, false, 0, 1.0f); return true; }
+    if (ends ("Pan"))    { const float o[2] { 0.0f, 40.0f }; v = rangeF (o, r, false, 0, 1.0f); return true; }
     if (ends ("Tune"))   { const float o[2] { -3.0f, 3.0f }; v = rangeF (o, r, false, 0, 0.5f); return true; }
     if (ends ("Drive"))  { const float o[2] { 0.0f, 40.0f }; v = rangeF (o, r, false, 0, 1.0f); return true; }
     if (ends ("Space"))  { const float o[2] { -30.0f, 50.0f }; v = rangeF (o, r, false, 0, 1.0f); return true; }

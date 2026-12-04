@@ -1325,12 +1325,12 @@ static void soundTests (const juce::File& outDir)
         const auto c0 = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
         fx (*q, snare, 0, 100.0f);
         const auto r1 = q->renderOffline (rate, 126.0, 0.0, 33.0, true);
-        const double th = 1.85 * juce::MathConstants<double>::pi / 4.0, want = std::tan (th) * std::tan (th);
+        // 1.5.1 PAN is AUTO-PAN: the hits take turns left / right (equal power each), so both sides get energy,
+        // the total is kept, and the sound really moved
         const double ratio = energy (r1, 1) / juce::jmax (1.0e-12, energy (r1, 0));
-        // (the built-in snare is itself a little stereo: centre within 1 %)
-        expect (std::abs (energy (c0, 0) - energy (c0, 1)) < 0.01 * energy (c0, 0) && std::abs (ratio / want - 1.0) < 0.02
+        expect (std::abs (energy (c0, 0) - energy (c0, 1)) < 0.01 * energy (c0, 0) && ratio > 0.5 && ratio < 2.0 && maxDiff (c0, r1) > 1.0e-3
                 && std::abs ((energy (r1, 0) + energy (r1, 1)) / (energy (c0, 0) + energy (c0, 1)) - 1.0) < 0.02,
-                "pan law: centre = equal, PAN R100 = R/L energy " + juce::String (ratio, 1) + " (sin/cos law " + juce::String (want, 1) + "), total power kept");
+                "auto-pan: centre = equal, AUTO-PAN 100 bounces L/R (R/L energy " + juce::String (ratio, 2) + "), total power kept");
     }
     // filter BUILD vs static: a low-pass at 500 Hz that opens with the build is far brighter just before the drop
     {
@@ -1773,22 +1773,156 @@ static void cpuTest()
 
 #include "Tests15.h"
 
+
+// 1.5.1 AUTO TURN-DOWN: with the window open, switching on KICK roll + CLAP + CRASH lowers OUTPUT (0.3 s later) so the
+// roll stays under -1 dBFS with no limiting; it never turns up, and a quiet roll is left alone
+static void turnDownTests()
+{
+    std::printf ("\n== auto turn-down ==\n");
+    auto pk = [] (const juce::AudioBuffer<float>& b) { return juce::jmax (b.getMagnitude (0, 0, b.getNumSamples()), b.getMagnitude (1, 0, b.getNumSamples())); };
+    auto pump = [] (int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+        p->applyStyle (0);
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        pump (100);
+        const float before = p->param ("output");
+        p->setParam ("kick", 4.0f); p->setParam ("clap", 1.0f); p->setParam ("crash", 1.0f);
+        pump (150);
+        expect (std::abs (p->param ("output") - before) < 0.01f, "waits for you to stop clicking (nothing at 0.15 s)");
+        pump (600);
+        const float after = p->param ("output");
+        const auto a = p->renderOffline (48000.0, p->hostBpm(), p->playPlan().cropStart() - 0.25, p->playPlan().len + 8.0, true);   // same span as the check; limiter off in tests
+        expect (after < before - 0.5f && pk (a) <= 0.892f, "TECH HOUSE + kick roll + clap + crash: OUTPUT " + juce::String (before, 1) + " -> " + juce::String (after, 1)
+                + " dB, peak " + juce::String (juce::Decibels::gainToDecibels (pk (a)), 2) + " dBFS without the limiter");
+        p->setParam ("output", -20.0f);
+        p->setParam ("crash", 0.0f);
+        pump (700);
+        expect (std::abs (p->param ("output") + 20.0f) < 0.01f, "never turns up: a quiet OUTPUT stays where you put it");
+    }
+}
+
+// 1.5.1 MY PRESETS: save -> change everything -> load gives the same roll back (dials, sounds, edited hits), as one UNDO
+static void myPresetTests()
+{
+    std::printf ("\n== MY PRESETS ==\n");
+    for (auto& f : AutoRollAudioProcessor::userPresets()) f.deleteFile();
+    auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+    p->applyStyle (6); p->setParam ("crash", 1.0f); p->setParam ("kick", 4.0f); p->setParam ("snarePan", 40.0f);
+    p->edit ([] (Edits& x, const Plan& g) { return addHit (x, g, snare, 1.25); });
+    auto state = [&p]
+    {
+        juce::MemoryBlock mb; p->getStateInformation (mb);
+        auto x = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        x->removeAttribute ("viewZoom"); x->removeAttribute ("viewStart"); x->removeAttribute ("randCount");
+        return x->toString();
+    };
+    const auto saved = state();
+    expect (p->saveUserPreset ("my test roll") && AutoRollAudioProcessor::userPresets().size() == 1, "SAVE writes MY TEST ROLL.autoroll");
+    expect (p->currentUserPreset() == "my test roll", "the saved one is shown as current");
+    p->applyStyle (2); p->setParam ("crash", 0.0f); p->setParam ("snarePan", 0.0f);
+    p->edit ([] (Edits& x, const Plan& g) { return addHit (x, g, snare, 2.75); });
+    const auto changed = state();
+    expect (changed != saved, "(the roll really changed before loading)");
+    expect (p->loadUserPreset (AutoRollAudioProcessor::userPresets()[0]), "loads");
+    expect (state() == saved, "loading gives back exactly the saved roll: dials, sounds, edited hits");
+    expect (p->canUndoEdit() && p->undoEdit() && state() == changed, "UNDO goes back to the roll before loading (one step)");
+    expect (! p->saveUserPreset ("   "), "a blank name isn't saved");
+    for (auto& f : AutoRollAudioProcessor::userPresets()) f.deleteFile();
+}
+
+// 1.5.1 SAFETY LIMITER: nothing over -1 dBFS with everything on, no added clicks, and exports line up exactly
+// (below the ceiling the limited render equals the unlimited one sample for sample: the 1 ms lookahead is compensated)
+static void limiterTests()
+{
+    std::printf ("\n== safety limiter ==\n");
+    RollEngine::safetyLimiter = true;
+    auto pk = [] (const juce::AudioBuffer<float>& b) { return juce::jmax (b.getMagnitude (0, 0, b.getNumSamples()), b.getMagnitude (1, 0, b.getNumSamples())); };
+    auto d2 = [] (const juce::AudioBuffer<float>& b) { float m = 0.0f; for (int ch = 0; ch < 2; ++ch) { auto* x = b.getReadPointer (ch); for (int i = 2; i < b.getNumSamples(); ++i) m = juce::jmax (m, std::abs (x[i] - 2.0f * x[i - 1] + x[i - 2])); } return m; };
+    float worst = 0.0f; bool clickOk = true; juce::String clicks;
+    for (int st = 0; st < numStyles; ++st)
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+        p->applyStyle (st);
+        p->setParam ("kick", 4.0f); p->setParam ("clap", 1.0f); p->setParam ("crash", 1.0f); p->setParam ("output", 0.0f);
+        const double len = p->uiPlan().len;
+        const auto on = p->renderOffline (48000.0, 128.0, 0.0, len + 40.0, true);
+        RollEngine::safetyLimiter = false;
+        const auto off = p->renderOffline (48000.0, 128.0, 0.0, len + 40.0, true);
+        RollEngine::safetyLimiter = true;
+        worst = juce::jmax (worst, pk (on));
+        const float g = RollEngine::limCeiling / juce::jmax (RollEngine::limCeiling, pk (off));   // the unlimited render turned down to the ceiling
+        std::printf ("  %-15s limited %.4f   original %.4f   turned down %.4f   GR %.1f dB\n", styles[st].name, d2 (on), d2 (off), d2 (off) * g, -juce::Decibels::gainToDecibels (g));
+        if (d2 (on) > d2 (off) * 1.02f + 1.0e-4f) { clickOk = false; clicks << styles[st].name << " "; }
+    }
+    expect (worst <= RollEngine::limCeiling + 1.0e-4f, "every style, kick roll + snare + clap + crash, OUTPUT 0 dB: peak " + juce::String (juce::Decibels::gainToDecibels (worst), 2) + " dBFS (ceiling -1)");
+    expect (clickOk, "the limiter adds no clicks (2nd difference no sharper than without it) " + clicks);
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+        p->applyStyle (0); p->setParam ("output", -24.0f);
+        const auto on = p->renderOffline (48000.0, 126.0, 0.0, 40.0, true);
+        RollEngine::safetyLimiter = false;
+        const auto off = p->renderOffline (48000.0, 126.0, 0.0, 40.0, true);
+        RollEngine::safetyLimiter = true;
+        float diff = 0.0f; for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < on.getNumSamples(); ++i) diff = juce::jmax (diff, std::abs (on.getSample (ch, i) - off.getSample (ch, i)));
+        expect (on.getNumSamples() == off.getNumSamples() && diff < 1.0e-6f, "below the ceiling: identical, sample for sample (exports line up), diff " + juce::String (diff, 8));
+        AutoRollAudioProcessor q; q.prepareToPlay (48000.0, 512);
+        expect (q.getLatencySamples() == 49, "reports 1 ms latency at 48 kHz (" + juce::String (q.getLatencySamples()) + " samples) so the DAW lines it up");
+    }
+    RollEngine::safetyLimiter = false;
+}
+
+// 3 Dec 2026 (Sam): does the end clip when kick, snare (+ clap) and crashes all play together? Every style with
+// KICK = Roll + hit, CLAP and CRASH on, rendered through the drop; peak in dBFS at the style's OUTPUT and at 0 dB
+static void peakCheck()
+{
+    RollEngine::safetyLimiter = true;
+    std::printf ("\n== peaks: kick roll + hit, snare, clap, crash all on ==\n");
+    float worst = -100.0f;
+    for (int st = 0; st < numStyles; ++st)
+    {
+        auto p = makeProc (hz::LicenceInfo::pro, 48000.0);
+        p->applyStyle (st);
+        p->setParam ("kick", 4.0f); p->setParam ("clap", 1.0f); p->setParam ("crash", 1.0f);
+        const double len = p->uiPlan().len, bpm = 128.0;
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        p->peakGuard(); p->setParam ("output", -3.0f);
+        const double guardMs = juce::Time::getMillisecondCounterHiRes() - t0;
+        auto a = p->renderOffline (48000.0, bpm, 0.0, len + 40.0, true);
+        auto pk = [] (const juce::AudioBuffer<float>& b) { return juce::Decibels::gainToDecibels (juce::jmax (b.getMagnitude (0, 0, b.getNumSamples()), b.getMagnitude (1, 0, b.getNumSamples())), -100.0f); };
+        int over = 0; for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < a.getNumSamples(); ++i) if (std::abs (a.getSample (ch, i)) > 1.0f) ++over;
+        const float out = p->param ("output"), at = pk (a);
+        p->setParam ("output", 0.0f);
+        auto b = p->renderOffline (48000.0, bpm, 0.0, len + 40.0, true);
+        int over0 = 0; for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < b.getNumSamples(); ++i) if (std::abs (b.getSample (ch, i)) > 1.0f) ++over0;
+        std::printf ("%-16s OUTPUT %5.1f dB: peak %6.2f dBFS (%d samples over 0)   at 0 dB: peak %6.2f dBFS (%d over)   peak check %.0f ms\n",
+                     styles[st].name, out, at, over, pk (b), over0, guardMs);
+        worst = juce::jmax (worst, at);
+    }
+    std::printf ("worst at the styles' own OUTPUT: %.2f dBFS\n", worst);
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
     if (argc < 2) { std::printf ("usage: AutoRollTest <outdir> [quick] | ui <outdir> | demos <outdir>\n"); return 2; }
     const juce::String mode (argv[1]);
     const bool sub = mode == "ui" || mode == "demos" || mode == "edit" || mode == "sound" || mode == "styles" || mode == "golden" || mode == "render"
-                     || mode == "t15" || mode == "quality" || mode == "review15" || mode == "ui15";
+                     || mode == "t15" || mode == "quality" || mode == "review15" || mode == "ui15" || mode == "peaks";
     const juce::File outDir (sub ? juce::File::getCurrentWorkingDirectory().getChildFile (argc > 2 ? argv[2] : ".")
                                  : juce::File::getCurrentWorkingDirectory().getChildFile (mode));
     if (mode != "render") outDir.createDirectory();
     const auto finderDir = outDir.getChildFile ("finder-test");
     finderDir.deleteRecursively();
     setenv ("AUTODRUMS_DATA_DIR", finderDir.getFullPathName().toRawUTF8(), 1);   // never touch the real AutoDrums index in tests
+    RollEngine::safetyLimiter = false;   // 1.5.1: the timing / mix tests check the engine itself (limiterTests() checks the limiter)
+    const auto presetDir = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("AutoRollTest-presets");
+    presetDir.deleteRecursively(); presetDir.createDirectory();
+    setenv ("AUTOROLL_PRESET_DIR", presetDir.getFullPathName().toRawUTF8(), 1);   // never touch ~/Music/99Hertz/AutoRoll/Presets
 
     if (mode == "ui") { snapshots (outDir); t15::snapshots15 (outDir); return 0; }
     if (mode == "ui15") { t15::snapshots15 (outDir); return 0; }
+    if (mode == "peaks") { peakCheck(); return 0; }
     if (mode == "quality") { t15::qualityTests(); std::printf ("\n%d failure(s)\n", hztest::failures); return hztest::failures == 0 ? 0 : 1; }
     if (mode == "review15") { t15::reviewRenders (outDir); return 0; }
     if (mode == "t15")
@@ -1847,6 +1981,9 @@ int main (int argc, char** argv)
     t15::presetTests();
     t15::riserAndSessionTests();
     t15::qualityTests();
+    limiterTests();
+    myPresetTests();
+    turnDownTests();
     if (argc < 3 || juce::String (argv[2]) != "quick") { snapshots (outDir); t15::snapshots15 (outDir); }
     if (hztest::env ("HZ_KEY_PRO").isNotEmpty())
         hztest::runLicenceTests<APP> ("autoroll", [] (APP& p) { return p.unlocked.load(); });

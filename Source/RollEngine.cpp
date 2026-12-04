@@ -68,6 +68,9 @@ void RollEngine::prepare (double sampleRate, int maxBlock)
 {
     sr = sampleRate > 0.0 ? sampleRate : 44100.0;
     maxBlockSize = juce::jmax (1, maxBlock);
+    limLen = juce::jlimit (8, limMax - 1, (int) std::lround (0.001 * sr));
+    limG = 1.0f; limRel = (float) std::exp (-1.0 / (0.060 * sr));
+    limPos = 0; limDL.fill (0.0f); limDR.fill (0.0f); limNeed.fill (1.0f); limHold.fill (1.0f); limSum = (double) limLen + 1.0;
     bus.setSize (10, subBlock, false, true, false);
     slotBus.setSize (numSlots * 4, subBlock, false, true, false);
     reverb.setSampleRate (sr);
@@ -191,7 +194,17 @@ void RollEngine::startVoice (const Event& e, int delay, double elapsed, const Sa
     v.d[0] = buf.getReadPointer (0); v.d[1] = buf.getReadPointer (buf.getNumChannels() > 1 ? 1 : 0);
     v.len = len; v.pos = src; v.inc = inc;
     const float g = e.gain * settings.slotGain[(size_t) juce::jlimit (0, numSlots - 1, e.slot)];
-    const float pan = juce::jlimit (-0.85f, 0.85f, override == nullptr ? e.pan + fx.pan : e.pan);   // 1.4 PAN on top of the roll's spread
+    // 1.5.1 AUTO-PAN (per sound): the hits bounce left / right, from a quarter of the amount to all of it at the drop,
+    // on top of the roll's own spread (RISE PAN)
+    float autoPan = 0.0f;
+    if (override == nullptr && fx.pan > 0.0f)
+    {
+        auto& flip = panFlip[(size_t) juce::jlimit (0, 15, e.slot)];
+        flip ^= 1;
+        const double x = plan.len > 0.0 ? juce::jlimit (0.0, 1.0, e.ppq / plan.len) : 1.0;
+        autoPan = (flip ? 1.0f : -1.0f) * fx.pan * (float) (0.25 + 0.75 * x);
+    }
+    const float pan = juce::jlimit (-0.85f, 0.85f, override == nullptr ? e.pan + autoPan : e.pan);
     const float th = (pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
     v.gl = g * std::cos (th) * juce::MathConstants<float>::sqrt2;
     v.gr = g * std::sin (th) * juce::MathConstants<float>::sqrt2;
@@ -312,6 +325,7 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
         pos = segBase + (done - segStart) * qps;
         windowFrom = pos;
     }
+    if (safetyLimiter) limit (L, R, n);
     expectedPpq = pos;
     haveExpected = source == 1 || source == 2;
     if (source == 2) auditionPpq = pos;
@@ -321,6 +335,32 @@ void RollEngine::process (float* L, float* R, int n, const Transport& t, const i
     uiActive = known;
     uiSource = known ? (source == 3 ? 3 : source) : 0;
     uiRel = known ? pos - anchorPpq : -1.0e9;
+}
+
+// SAFETY LIMITER (see RollEngine.h). W = limLen + 1 samples: hold[n] = the lowest gain any sample in the last W needs;
+// the gain is the average of hold over the last W (it glides down and reaches what the peak needs exactly when the
+// peak leaves the 1 ms delay), then a 60 ms release. Stereo-linked. O(W) min per sample, W ~ 48: cheap.
+void RollEngine::limit (float* L, float* R, int n)
+{
+    const int W = limLen + 1;
+    for (int i = 0; i < n; ++i)
+    {
+        const float pk = juce::jmax (std::abs (L[i]), std::abs (R[i]));
+        const int w = limPos;
+        const float outL = limDL[(size_t) w], outR = limDR[(size_t) w];   // the sample from limLen ago (W-slot ring)
+        limDL[(size_t) w] = L[i]; limDR[(size_t) w] = R[i];
+        const float need = pk > limCeiling ? limCeiling / pk : 1.0f;
+        float h = need;   // min over need[n-W .. n]: the ring still holds the outgoing sample's need in slot w
+        for (int k = 0; k < W; ++k) h = juce::jmin (h, limNeed[(size_t) k]);
+        limNeed[(size_t) w] = need;
+        limSum += (double) h - (double) limHold[(size_t) w];
+        limHold[(size_t) w] = h;
+        const float a = (float) (limSum / (double) W);
+        limG = juce::jmin (a, 1.0f - (1.0f - limG) * limRel);
+        L[i] = outL * limG; R[i] = outR * limG;
+        if (limG < limMinGain) limMinGain = limG;
+        limPos = limPos + 1 >= W ? 0 : limPos + 1;
+    }
 }
 
 float RollEngine::slotCutoff (int slot, double rel) const

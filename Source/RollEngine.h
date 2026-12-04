@@ -54,7 +54,7 @@ enum Trigger : int { atBar = 0, midiNote };
 //   (crash, the drop kick) send SPACE x 0.6, so 0 = as before. MUTE / SOLO: DAW rules (Features.h: free), 10 ms ramps.
 struct SlotFx
 {
-    float pan = 0.0f;              // -1..1
+    float pan = 0.0f;              // 1.5.1: AUTO-PAN amount 0..1 (was a fixed -1..1 position)
     int filterType = 0;            // 0 off, 1 low-pass, 2 high-pass
     float cutoff = 1000.0f;        // Hz
     bool filterBuild = false;
@@ -157,6 +157,7 @@ private:
     Plan plan;
     std::array<SamplePtr, numSlots> samples;
     std::array<Voice, maxVoices> voices;
+    std::array<uint8_t, 16> panFlip {};   // 1.5.1 AUTO-PAN: each sound's hits take turns left / right
     juce::uint32 ageCounter = 0;
 
     double sr = 44100.0, curBpm = 120.0, curBpb = 4.0;
@@ -173,6 +174,21 @@ private:
     SVF hp[2], sendHp[2], riserBp[2], lp[2];   // lp: 1.2 LOW-PASS OPEN
     juce::Random noise { 99 };
     float hpHz = 20.0f, lpHz = 20000.0f, sendG = 0.0f, riserG = 0.0f, riserF = 350.0f, gateG = 1.0f, outG = 1.0f;
+public:
+    // 1.5.1 SAFETY LIMITER (Sam, 3 Dec: kick roll + snare + crash at the drop went up to +4 dBFS): the last thing on the
+    // output. 1 ms lookahead (reported as latency; the DAW lines it up), the gain glides down over that 1 ms so the peak
+    // lands at the ceiling (-1 dBFS) with no click, 60 ms release. Below the ceiling it only delays by 1 ms.
+    static constexpr float limCeiling = 0.891f;   // -1 dBFS
+    static inline bool safetyLimiter = true;       // tests that check the mix adds up exactly turn it off
+    int latencySamples() const { return safetyLimiter ? limLen + 1 : 0; }   // the delay is W = limLen + 1 samples
+    float limMinGain = 1.0f;                       // the deepest it went (tests)
+private:
+    void limit (float* L, float* R, int n);
+    static constexpr int limMax = 256;
+    int limLen = 48, limPos = 0;
+    std::array<float, limMax> limDL {}, limDR {}, limNeed {}, limHold {};
+    double limSum = 0.0;
+    float limG = 1.0f, limRel = 0.9997f;
     bool gapCleared = false;
 
     // timeline state

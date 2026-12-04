@@ -89,7 +89,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "kickRoll", 1 }, "Kick roll", d.kickRoll));
     // 1.2 (appended; a 1.1 session gets the 1.1-equivalent values on load: setStateInformation)
     choice ("velShape", "Feel", { "Ramp", "Accents", "Wave" }, d.velShape);
-    choice ("filterMode", "Filter type", { "High-pass up", "Low-pass opens" }, d.filterMode);
+    choice ("filterMode", "Filter type", { "Low-cut up", "Low-pass opens", "Off" }, d.filterMode);   // 1.5.1: Off
     choice ("crashBuild", "Crash on every beat", { "Off", "Last bar", "Last 2 bars" }, d.crashBuild);
     choice ("kickRollBars", "Kick roll length", { "1 bar", "2 bars", "4 bars" }, kickRollChoice (d.kickRollBars));
     // 1.4 (appended): per-sound controls + MUTE / SOLO, one set per slot. Defaults = the 1.3 sound exactly.
@@ -97,7 +97,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout AutoRollAudioProcessor::crea
     {
         const String px (slotParamPrefix (s)), nm (String (slotNames[s]).substring (0, 1) + String (slotNames[s]).substring (1).toLowerCase());
         const String name = s == fill ? String ("Fill") : nm.upToFirstOccurrenceOf (" ", false, false);
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Pan", 1 }, name + " pan", NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("%")));
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Pan", 1 }, name + " auto-pan", NormalisableRange<float> (0.0f, 100.0f, 1.0f), 0.0f,   // 1.5.1: an amount (was L/R)
+                                                                        AudioParameterFloatAttributes().withLabel ("%")));
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { px + "Filter", 1 }, name + " filter", StringArray { "Off", "Low-pass", "High-pass" }, 0));
         NormalisableRange<float> hz (20.0f, 20000.0f); hz.setSkewForCentre (632.0f);
         l.add (std::make_unique<AudioParameterFloat> (ParameterID { px + "Cutoff", 1 }, name + " cutoff", hz, 1000.0f, AudioParameterFloatAttributes().withLabel ("Hz")));
@@ -294,6 +295,7 @@ EngineSettings AutoRollAudioProcessor::rawSettings() const
     p.kickRoll = param ("kickRoll") > 0.5f;
     p.velShape = juce::jlimit (0, 2, ci ("velShape"));
     p.filterMode = juce::jlimit (0, 1, ci ("filterMode"));
+    if (ci ("filterMode") == 2) p.filter = 0.0f;   // 1.5.1 FILTER OFF
     p.crashBuild = crashBuildChoices[juce::jlimit (0, 2, ci ("crashBuild"))];
     p.kickRollBars = kickRollChoices[juce::jlimit (0, 2, ci ("kickRollBars"))];
     p.barFills = juce::jlimit (0, 3, ci ("barFills"));
@@ -608,6 +610,50 @@ void AutoRollAudioProcessor::regenLanes (unsigned mask)
     if (any) setEdits (next);
 }
 
+juce::Array<juce::File> AutoRollAudioProcessor::userPresets()
+{
+    auto files = userPresetFolder().findChildFiles (juce::File::findFiles, false, "*.autoroll");
+    std::sort (files.begin(), files.end(), [] (const juce::File& a, const juce::File& b)
+               { return a.getFileNameWithoutExtension().compareIgnoreCase (b.getFileNameWithoutExtension()) < 0; });
+    return files;
+}
+
+bool AutoRollAudioProcessor::saveUserPreset (const juce::String& name)
+{
+    const auto clean = juce::File::createLegalFileName (name.trim()).trim();
+    if (clean.isEmpty()) return false;
+    juce::MemoryBlock mb;
+    getStateInformation (mb);
+    auto xml = getXmlFromBinary (mb.getData(), (int) mb.getSize());
+    if (xml == nullptr) return false;
+    xml->removeAttribute ("viewZoom"); xml->removeAttribute ("viewStart");   // the view isn't part of the roll
+    auto dir = userPresetFolder();
+    if (! dir.createDirectory()) return false;
+    if (! xml->writeTo (dir.getChildFile (clean + ".autoroll"))) return false;
+    userPresetName = clean;
+    presetIndex = -1;
+    return true;
+}
+
+bool AutoRollAudioProcessor::loadUserPreset (const juce::File& file)
+{
+    auto xml = juce::XmlDocument::parse (file);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType())) return false;
+    auto before = captureAll();
+    historyBefore (before);
+    // setStateInformation starts a session fresh (clears UNDO): keep this session's steps, the preset is one more
+    auto keepUndo = undoStack; auto keepHistory = history;
+    juce::MemoryBlock mb;
+    copyXmlToBinary (*xml, mb);
+    setStateInformation (mb.getData(), (int) mb.getSize());
+    undoStack = std::move (keepUndo); history = std::move (keepHistory);
+    presetIndex = -1;
+    userPresetName = file.getFileNameWithoutExtension();
+    pushUndo (std::move (before));
+    historyAfter();
+    return true;
+}
+
 float AutoRollAudioProcessor::peakGuard()
 {
     const bool u = unlocked.load();
@@ -615,6 +661,7 @@ float AutoRollAudioProcessor::peakGuard()
     const double bpm = lastBpm.load();
     auto a = renderOffline (sr > 0.0 ? sr : 44100.0, bpm, pl.cropStart() - 0.25, pl.len + 2.0 * pl.s.beatsPerBar, u);
     const float peak = juce::jmax (a.getMagnitude (0, 0, a.getNumSamples()), a.getMagnitude (1, 0, a.getNumSamples()));
+    lastGuardMs = juce::Time::getMillisecondCounterHiRes();
     const float limit = 0.891f;   // -1 dBFS (room for the riser's noise at another sample rate)
     if (peak > limit)
     {
@@ -628,11 +675,13 @@ bool AutoRollAudioProcessor::randomPart (int part, bool gentle)
 {
     if (! canRandom() || part < 0 || part >= rnd::numParts || isPartLocked (part)) return false;
     auto before = captureAll();
+    historyBefore (before);
     rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + (juce::uint64) part));
     applyPartDials (part, gentle, rng);
     regenLanes (partLanes (part));
     pushUndo (std::move (before));
     peakGuard();
+    historyAfter();
     return true;
 }
 
@@ -640,6 +689,7 @@ bool AutoRollAudioProcessor::newRoll (bool gentle)
 {
     if (! canRandom()) return false;
     auto before = captureAll();
+    historyBefore (before);
     rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + 63u));
     unsigned lanes = 0;
     for (int part = 0; part < rnd::numParts; ++part)
@@ -664,6 +714,7 @@ bool AutoRollAudioProcessor::newRoll (bool gentle)
     presetIndex = -1;
     pushUndo (std::move (before));
     peakGuard();
+    historyAfter();
     return true;
 }
 
@@ -671,10 +722,74 @@ bool AutoRollAudioProcessor::randomSound (int slot, bool similarOnly)
 {
     if (! canRandom() || slot < 0 || slot >= numSlots) return false;
     auto before = captureAll();
+    historyBefore (before);
     rnd::Rng rng (rnd::mix (randSeed, (juce::uint64) (++randCount) * 64u + 40u + (juce::uint64) slot));
     randomSounds (1u << slot, similarOnly, rng);
     pushUndo (std::move (before));
     peakGuard();
+    historyAfter();
+    return true;
+}
+
+// ── 1.5.1 HISTORY ─────────────────────────────────────────────────────────────
+std::vector<AutoRollAudioProcessor::ThumbHit> AutoRollAudioProcessor::thumbNow()
+{
+    const auto& pl = uiPlan();
+    std::vector<ThumbHit> v;
+    v.reserve (pl.events.size());
+    const double len = juce::jmax (1.0, pl.len);
+    for (auto& e : pl.events)
+        if (e.ppq <= len + 1.0e-6 && isAudible (e.slot)) v.push_back ({ (uint8_t) e.slot, (float) juce::jlimit (0.0, 1.0, e.ppq / len), e.gain });
+    return v;
+}
+
+bool AutoRollAudioProcessor::sameState (const UndoEntry& a, const UndoEntry& b) const
+{
+    if (a.edits != b.edits || a.params.size() != b.params.size()) return false;
+    for (size_t i = 0; i < a.params.size(); ++i)
+        if (a.params[i].first != b.params[i].first || std::abs (a.params[i].second - b.params[i].second) > 1.0e-6f) return false;
+    if (a.hasSounds && b.hasSounds)
+        for (int s = 0; s < numSlots; ++s)
+            if (a.sounds[(size_t) s].path != b.sounds[(size_t) s].path || a.sounds[(size_t) s].builtin != b.sounds[(size_t) s].builtin) return false;
+    return true;
+}
+
+void AutoRollAudioProcessor::historyBefore (const UndoEntry& before)
+{
+    if (! history.empty() && sameState (history.back().state, before)) return;
+    history.push_back ({ before, thumbNow() });
+    while ((int) history.size() > historyMax) history.erase (history.begin());
+}
+
+void AutoRollAudioProcessor::historyAfter()
+{
+    auto now = captureAll();
+    for (size_t i = 0; i < history.size(); ++i)
+        if (sameState (history[i].state, now)) { history.erase (history.begin() + (long) i); break; }   // no doubles
+    history.push_back ({ std::move (now), thumbNow() });
+    while ((int) history.size() > historyMax) history.erase (history.begin());
+}
+
+int AutoRollAudioProcessor::historyCurrent() const
+{
+    const auto now = captureAll();
+    for (int i = (int) history.size(); --i >= 0;) if (sameState (history[(size_t) i].state, now)) return i;
+    return -1;
+}
+
+bool AutoRollAudioProcessor::jumpToHistory (int i)
+{
+    if (i < 0 || i >= (int) history.size()) return false;
+    auto now = captureAll();
+    if (sameState (history[(size_t) i].state, now)) return false;
+    // the roll you are leaving goes in the strip too (if it isn't there), so nothing is lost
+    bool known = false;
+    for (auto& h : history) known |= sameState (h.state, now);
+    const auto target = history[(size_t) i].state;
+    if (! known) { history.push_back ({ now, thumbNow() }); while ((int) history.size() > historyMax) history.erase (history.begin()); }
+    pushUndo (std::move (now));
+    restore (target);
+    presetIndex = -1;
     return true;
 }
 
@@ -787,6 +902,7 @@ bool AutoRollAudioProcessor::loadPreset (int i)
     if (! presetAllowed (i)) return false;
     const auto& pr = presets()[(size_t) i];
     auto before = captureAll();
+    historyBefore (before);
     applyStyle (pr.style, false);
     for (auto& d : pr.dials) setParam (d.id, d.v);
     for (int s = 0; s < numSlots; ++s)
@@ -815,8 +931,10 @@ bool AutoRollAudioProcessor::loadPreset (int i)
         setEdits (ed);
     }
     presetIndex = i;
+    userPresetName.clear();
     pushUndo (std::move (before));
     peakGuard();
+    historyAfter();
     return true;
 }
 
@@ -1152,6 +1270,7 @@ void AutoRollAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 {
     sr = sampleRate;
     engine.prepare (sampleRate, samplesPerBlock);
+    setLatencySamples (engine.latencySamples());   // 1.5.1: the safety limiter's 1 ms lookahead (the DAW lines it up)
     const juce::SpinLock::ScopedLockType l (sampleLock);
     pendingDirty = true;
 }
@@ -1234,14 +1353,21 @@ juce::AudioBuffer<float> AutoRollAudioProcessor::renderOffline (double rate, dou
     Transport t; t.playing = true; t.bpm = bpm; t.beatsPerBar = lastBpb.load();
     const double anchor = 4.0 * t.beatsPerBar;
     const int total = juce::jmax (1, (int) std::ceil ((to - from) * 60.0 / bpm * rate));
-    juce::AudioBuffer<float> out (2, total);
+    const int lat = e.latencySamples();   // 1.5.1: render the limiter's lookahead extra and drop it, so exports line up
+    juce::AudioBuffer<float> out (2, total + lat);
     out.clear();
-    for (int done = 0; done < total;)
+    for (int done = 0; done < total + lat;)
     {
-        const int m = juce::jmin (512, total - done);
+        const int m = juce::jmin (512, total + lat - done);
         t.ppq = anchor + from + done * bpm / 60.0 / rate;
         e.process (out.getWritePointer (0, done), out.getWritePointer (1, done), m, t);
         done += m;
+    }
+    if (lat > 0)
+    {
+        juce::AudioBuffer<float> trimmed (2, total);
+        for (int ch = 0; ch < 2; ++ch) trimmed.copyFrom (ch, 0, out, ch, lat, total);
+        return trimmed;
     }
     return out;
 }
@@ -1449,7 +1575,7 @@ void AutoRollAudioProcessor::setStateInformation (const void* data, int size)
             }
             loaded = ed;
         }
-        undoStack.clear(); redoStack.clear();
+        undoStack.clear(); redoStack.clear(); history.clear();
         setEdits (loaded);
     }
     for (int s = 0; s < numSlots; ++s) { chosen[(size_t) s] = builtinSample (s, 0); sources[(size_t) s] = { 0, {} }; }
