@@ -214,10 +214,12 @@ void DrumLibrary::start()
 
 DrumLibrary::~DrumLibrary()
 {
+    // 1.5.2: never kill the thread (stopThread's timeout did): scan()'s worker threads use its locals and this
+    // object. Cancel, then wait: scan() stops at the next file and joins its workers before it returns.
     cancel = true;
     signalThreadShouldExit();
     notify();
-    stopThread (10000);
+    waitForThreadToExit (-1);
     cancelPendingUpdate();
 }
 
@@ -275,7 +277,8 @@ void DrumLibrary::run()
         if (! again.exchange (false)) { wait (-1); continue; }
         scanning = true;
         cancel = false;
-        scan();
+        try { scan(); }
+        catch (...) {}   // 1.5.2: nothing may escape the thread (std::terminate = the host closes)
         scanning = false;
         triggerAsyncUpdate();
     }
@@ -360,13 +363,6 @@ namespace
 {
 struct FileRec { juce::String path; juce::int64 size, mtime; int root; };
 
-bool audioExt (const fs::path& p)
-{
-    auto e = p.extension().string();
-    std::transform (e.begin(), e.end(), e.begin(), [] (unsigned char c) { return (char) std::tolower (c); });
-    return e == ".wav" || e == ".aif" || e == ".aiff" || e == ".flac";
-}
-
 juce::String toJuce (const fs::path& p)
 {
    #if JUCE_WINDOWS
@@ -374,6 +370,13 @@ juce::String toJuce (const fs::path& p)
    #else
     return juce::String::fromUTF8 (p.string().c_str());
    #endif
+}
+
+bool audioExt (const fs::path& p)
+{
+    // 1.5.2: not path::string(): on Windows that throws for names the ANSI code page can't hold (emoji, CJK...)
+    const auto e = toJuce (p.extension()).toLowerCase();
+    return e == ".wav" || e == ".aif" || e == ".aiff" || e == ".flac";
 }
 }
 
@@ -464,39 +467,60 @@ void DrumLibrary::scan()
     std::vector<char> state (todo.size(), 0);   // 0 waiting, 1 ok, 2 unreadable
     std::atomic<size_t> next { 0 };
     const int nw = workers > 0 ? workers : juce::jlimit (1, 8, (int) std::thread::hardware_concurrency() - 2);
+    std::atomic<bool> quit { false };
+    std::atomic<int> running { 0 };
     std::vector<std::thread> pool;
+    // 1.5.2: the workers are always joined before the locals they use go away, even if something below throws
+    struct JoinAll
+    {
+        std::vector<std::thread>& p; std::atomic<bool>& q;
+        ~JoinAll() { q = true; for (auto& t : p) if (t.joinable()) t.join(); }
+    } joinAll { pool, quit };
     for (int w = 0; w < nw && ! todo.empty(); ++w)
+    {
+        ++running;
         pool.emplace_back ([&]
         {
-            juce::AudioFormatManager fm;
-            fm.registerBasicFormats();
-            for (;;)
+            try
             {
-                if (stop()) return;
-                const size_t k = next.fetch_add (1);
-                if (k >= todo.size()) return;
-                const auto& f = files[todo[k]];
-                Entry e;
-                e.path = f.path; e.size = f.size; e.mtime = f.mtime; e.root = f.root;
-                double secs = 0.0;
-                const bool ok = analyseFile (fm, juce::File (f.path), e.feat, secs, maxOneShotSeconds);
-                e.seconds = (float) secs;
-                if (ok)
+                juce::AudioFormatManager fm;
+                fm.registerBasicFormats();
+                for (;;)
                 {
-                    const auto res = classify (e.path, e.feat, secs);
-                    e.cat = res.cat; e.audioCat = res.audioCat; e.source = res.source;
-                    e.name = juce::File (e.path).getFileNameWithoutExtension();
-                    e.pack = packHash (e.path);
-                    results[k] = std::move (e);
+                    if (stop() || quit.load()) break;
+                    const size_t k = next.fetch_add (1);
+                    if (k >= todo.size()) break;
+                    bool ok = false;
+                    try
+                    {
+                        const auto& f = files[todo[k]];
+                        Entry e;
+                        e.path = f.path; e.size = f.size; e.mtime = f.mtime; e.root = f.root;
+                        double secs = 0.0;
+                        ok = analyseFile (fm, juce::File (f.path), e.feat, secs, maxOneShotSeconds);
+                        e.seconds = (float) secs;
+                        if (ok)
+                        {
+                            const auto res = classify (e.path, e.feat, secs);
+                            e.cat = res.cat; e.audioCat = res.audioCat; e.source = res.source;
+                            e.name = juce::File (e.path).getFileNameWithoutExtension();
+                            e.pack = packHash (e.path);
+                            results[k] = std::move (e);
+                        }
+                    }
+                    catch (...) { ok = false; }   // this file counts as unreadable
+                    std::atomic_thread_fence (std::memory_order_release);
+                    state[k] = ok ? 1 : 2;
+                    ++analysed;
                 }
-                std::atomic_thread_fence (std::memory_order_release);
-                state[k] = ok ? 1 : 2;
-                ++analysed;
             }
+            catch (...) {}   // never let an exception escape a std::thread
+            --running;
         });
+    }
 
     auto lastPublish = juce::Time::getMillisecondCounterHiRes();
-    while (analysed.load() < (int) todo.size() && ! stop())
+    while (analysed.load() < (int) todo.size() && running.load() > 0 && ! stop())
     {
         juce::Thread::sleep (50);
         if (juce::Time::getMillisecondCounterHiRes() - lastPublish > 1500.0)

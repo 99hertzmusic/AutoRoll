@@ -4,6 +4,14 @@
 
 using namespace roll;
 
+#if JUCE_WINDOWS
+// The two user32 calls DragKey needs, declared here rather than pulling <windows.h> into this file
+// (same signatures as winuser.h, so they're compatible if it ever gets included too).
+struct HWND__;
+extern "C" __declspec(dllimport) HWND__* __stdcall GetAncestor (HWND__* hwnd, unsigned int gaFlags);
+extern "C" __declspec(dllimport) HWND__* __stdcall SetFocus (HWND__* hwnd);
+#endif
+
 // ── ProPanel ─────────────────────────────────────────────────────────────────
 static void styleBox (juce::TextEditor& t, const juce::String& placeholder)
 {
@@ -299,8 +307,16 @@ void DragKey::mouseDrag (const juce::MouseEvent& e)
     if (dragged || e.getDistanceFromDragStart() < 7 || makeFile == nullptr) return;
     if (allowed && ! allowed()) return;
     dragged = true;
-    const auto f = makeFile();
-    if (f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
+    const auto f = makeFile();   // renders synchronously: the button may have been let go meanwhile
+    if (! f.existsAsFile() || ! juce::ModifierKeys::getCurrentModifiersRealtime().isLeftButtonDown()) return;
+   #if JUCE_WINDOWS
+    // 1.5.2: Ableton (Windows) can crash if the plugin window holds focus as the OLE drag starts
+    // (forum.juce.com/t/65028): hand focus back to the host's top window first.
+    if (auto* peer = getPeer())
+        if (auto* h = static_cast<HWND__*> (peer->getNativeHandle()))
+            ::SetFocus (::GetAncestor (h, 3 /* GA_ROOTOWNER */));
+   #endif
+    juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this);
 }
 
 // ── Timeline + NOTE EDITOR (1.3) ─────────────────────────────────────────────
@@ -2206,11 +2222,12 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
                 m.addSeparator();
                 m.addItem (100, "Kick follows the whole roll (up to 1/16)", true, p.param ("kickRoll") > 0.5f);
             }
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&key), [this, &p] (int r)
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&key), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
             {
+                if (safe == nullptr) return;   // 1.5.2: the window closed while the menu was open
                 if (r == 100) p.setParam ("kickRoll", p.param ("kickRoll") > 0.5f ? 0.0f : 1.0f);
-                else if (r > 0) p.setParam (slot == kick ? "kick" : "fill", (float) (r - 1));
-                ed.refreshAll();
+                else if (r > 0) p.setParam (safe->slot == kick ? "kick" : "fill", (float) (r - 1));
+                safe->ed.refreshAll();
             });
         }
         ed.refreshAll();
@@ -2231,11 +2248,12 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
                 m.addItem (2, "Crash on every beat of the last bar", true, cur == 1);
                 m.addItem (3, "Crash on every beat of the last 2 bars", true, cur == 2);
             }
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [this, &p, id] (int r)
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p, id] (int r)
             {
+                if (safe == nullptr) return;
                 if (r > 0) p.setParam (id, (float) (r - 1));
-                if (r > 0 && slot == crash && r > 1) p.setParam ("crash", 1.0f);
-                ed.refreshAll();
+                if (r > 0 && safe->slot == crash && r > 1) p.setParam ("crash", 1.0f);
+                safe->ed.refreshAll();
             });
             return;
         }
@@ -2248,10 +2266,11 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
             m.addItem (1, "Roll on the SNARE", true, cur == 0);
             m.addItem (2, "Roll on the CLAP", true, cur == 1);
             m.addItem (3, "Roll on PERCUSSION (the FILL / TOM sound)", true, cur == 2);
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [this, &p] (int r)
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
             {
+                if (safe == nullptr) return;
                 if (r > 0) p.setParam ("voice", (float) (r - 1));
-                ed.refreshAll();
+                safe->ed.refreshAll();
             });
             return;
         }
@@ -2260,10 +2279,11 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
         m.setLookAndFeel (&ed.getLookAndFeel());
         const int cur = (int) std::lround (p.param ("fillLength"));
         for (int i = 0; i < 4; ++i) m.addItem (i + 1, fillLenNames[i], true, i == cur);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [this, &p] (int r)
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
         {
+            if (safe == nullptr) return;
             if (r > 0) p.setParam ("fillLength", (float) (r - 1));
-            ed.refreshAll();
+            safe->ed.refreshAll();
         });
     };
     prevKey.onClick = [this, &p] { ed.selectSlot (slot); if (! p.step (slot, -1)) ed.openPro ("MORE SOUNDS + DRUM FINDER ARE IN THE UPGRADE"); ed.refreshAll(); };
@@ -2553,10 +2573,11 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         m.addItem (1, "Off: straight 1/8, 1/16, 1/32", true, cur == 0);
         m.addItem (2, "End: the last speed is a triplet (speed garage, breaks)", true, cur == 1);
         m.addItem (3, "All: every speed from 1/8 up is a triplet", true, cur == 2);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tripletKey), [this] (int r)
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tripletKey), [safe = juce::Component::SafePointer<AutoRollAudioProcessorEditor> (this)] (int r)
         {
-            if (r > 0) proc.setParam ("triplet", (float) (r - 1));
-            refreshAll();
+            if (safe == nullptr) return;   // 1.5.2: the window closed while the menu was open
+            if (r > 0) safe->proc.setParam ("triplet", (float) (r - 1));
+            safe->refreshAll();
         });
     };
 
@@ -2568,10 +2589,11 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         m.addItem (1, "Ramp: every hit a little louder than the last", true, cur == 0);
         m.addItem (2, "Accents: hits on the beat loud, the ones between softer (most builds)", true, cur == 1);
         m.addItem (3, "Wave: up and down every bar while it gets bigger (hard house)", true, cur == 2);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&feelKey), [this] (int r)
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&feelKey), [safe = juce::Component::SafePointer<AutoRollAudioProcessorEditor> (this)] (int r)
         {
-            if (r > 0) proc.setParam ("velShape", (float) (r - 1));
-            refreshAll();
+            if (safe == nullptr) return;
+            if (r > 0) safe->proc.setParam ("velShape", (float) (r - 1));
+            safe->refreshAll();
         });
     };
     filterTypeKey.onClick = [this]

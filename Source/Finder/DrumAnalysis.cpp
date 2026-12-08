@@ -265,25 +265,37 @@ bool analyseFile (juce::AudioFormatManager& fm, const juce::File& f, Features& o
 {
     out = {};
     seconds = 0.0;
-    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (f));
-    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
-        return false;
-    seconds = (double) reader->lengthInSamples / reader->sampleRate;
-    if (seconds > maxSeconds)
-        return true;   // a loop / long sound: not decoded
-
-    const int len = (int) reader->lengthInSamples;
-    const int ch = juce::jlimit (1, 2, (int) reader->numChannels);
-    juce::AudioBuffer<float> buf (ch, len);
-    if (! reader->read (&buf, 0, len, 0, true, ch > 1))
-        return false;
-    if (ch > 1)
+    try   // 1.5.2: a corrupt header (or no memory) makes this file unreadable, never an exception on a worker thread
     {
-        buf.addFrom (0, 0, buf, 1, 0, len);
-        buf.applyGain (0, 0, len, 0.5f);
+        std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (f));
+        if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+            return false;
+        seconds = (double) reader->lengthInSamples / reader->sampleRate;
+        if (seconds > maxSeconds)
+            return true;   // a loop / long sound: not decoded
+
+        // 1.5.2: a one-shot is a few seconds; a header claiming millions of samples (a huge bogus sample rate)
+        // would overflow the int length or ask for gigabytes. 1 << 23 = 8.3M samples (> 10 s at 768 kHz).
+        if (reader->lengthInSamples > ((juce::int64) 1 << 23))
+            return false;
+        const int len = (int) reader->lengthInSamples;
+        const int ch = juce::jlimit (1, 2, (int) reader->numChannels);
+        juce::AudioBuffer<float> buf (ch, len);
+        if (! reader->read (&buf, 0, len, 0, true, ch > 1))
+            return false;
+        if (ch > 1)
+        {
+            buf.addFrom (0, 0, buf, 1, 0, len);
+            buf.applyGain (0, 0, len, 0.5f);
+        }
+        out = analyse (buf.getReadPointer (0), len, reader->sampleRate, seconds);
+        return out.valid;
     }
-    out = analyse (buf.getReadPointer (0), len, reader->sampleRate, seconds);
-    return out.valid;
+    catch (...)
+    {
+        out = {};
+        return false;
+    }
 }
 
 // ── Name ─────────────────────────────────────────────────────────────────────
