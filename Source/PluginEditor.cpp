@@ -2222,7 +2222,8 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
                 m.addSeparator();
                 m.addItem (100, "Kick follows the whole roll (up to 1/16)", true, p.param ("kickRoll") > 0.5f);
             }
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&key), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
+            juce::Component::SafePointer<SlotStrip> safe (this);   // (declared here: MSVC reads 'this' in a nested init-capture as the lambda)
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&key), [safe, &p] (int r)
             {
                 if (safe == nullptr) return;   // 1.5.2: the window closed while the menu was open
                 if (r == 100) p.setParam ("kickRoll", p.param ("kickRoll") > 0.5f ? 0.0f : 1.0f);
@@ -2248,7 +2249,8 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
                 m.addItem (2, "Crash on every beat of the last bar", true, cur == 1);
                 m.addItem (3, "Crash on every beat of the last 2 bars", true, cur == 2);
             }
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p, id] (int r)
+            juce::Component::SafePointer<SlotStrip> safe (this);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe, &p, id] (int r)
             {
                 if (safe == nullptr) return;
                 if (r > 0) p.setParam (id, (float) (r - 1));
@@ -2266,7 +2268,8 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
             m.addItem (1, "Roll on the SNARE", true, cur == 0);
             m.addItem (2, "Roll on the CLAP", true, cur == 1);
             m.addItem (3, "Roll on PERCUSSION (the FILL / TOM sound)", true, cur == 2);
-            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
+            juce::Component::SafePointer<SlotStrip> safe (this);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe, &p] (int r)
             {
                 if (safe == nullptr) return;
                 if (r > 0) p.setParam ("voice", (float) (r - 1));
@@ -2279,7 +2282,8 @@ SlotStrip::SlotStrip (AutoRollAudioProcessorEditor& e, int s) : slot (s), ed (e)
         m.setLookAndFeel (&ed.getLookAndFeel());
         const int cur = (int) std::lround (p.param ("fillLength"));
         for (int i = 0; i < 4; ++i) m.addItem (i + 1, fillLenNames[i], true, i == cur);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe = juce::Component::SafePointer<SlotStrip> (this), &p] (int r)
+        juce::Component::SafePointer<SlotStrip> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&modeKey), [safe, &p] (int r)
         {
             if (safe == nullptr) return;
             if (r > 0) p.setParam ("fillLength", (float) (r - 1));
@@ -2573,7 +2577,8 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         m.addItem (1, "Off: straight 1/8, 1/16, 1/32", true, cur == 0);
         m.addItem (2, "End: the last speed is a triplet (speed garage, breaks)", true, cur == 1);
         m.addItem (3, "All: every speed from 1/8 up is a triplet", true, cur == 2);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tripletKey), [safe = juce::Component::SafePointer<AutoRollAudioProcessorEditor> (this)] (int r)
+        juce::Component::SafePointer<AutoRollAudioProcessorEditor> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&tripletKey), [safe] (int r)
         {
             if (safe == nullptr) return;   // 1.5.2: the window closed while the menu was open
             if (r > 0) safe->proc.setParam ("triplet", (float) (r - 1));
@@ -2589,7 +2594,8 @@ AutoRollAudioProcessorEditor::AutoRollAudioProcessorEditor (AutoRollAudioProcess
         m.addItem (1, "Ramp: every hit a little louder than the last", true, cur == 0);
         m.addItem (2, "Accents: hits on the beat loud, the ones between softer (most builds)", true, cur == 1);
         m.addItem (3, "Wave: up and down every bar while it gets bigger (hard house)", true, cur == 2);
-        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&feelKey), [safe = juce::Component::SafePointer<AutoRollAudioProcessorEditor> (this)] (int r)
+        juce::Component::SafePointer<AutoRollAudioProcessorEditor> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&feelKey), [safe] (int r)
         {
             if (safe == nullptr) return;
             if (r > 0) safe->proc.setParam ("velShape", (float) (r - 1));
